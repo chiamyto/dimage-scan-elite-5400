@@ -1046,6 +1046,7 @@ int dse5400_escl_serve(dse5400 *s, const dse5400_escl_options *o)
 #endif
     time_t last_btn = 0;
     for (;;) {
+        if (o->should_stop && o->should_stop(o->stop_ud)) break;
 #ifdef __APPLE__
         int now = g.shared ? dse5400_usb_present() : 1;
         if (now != present) {
@@ -1067,7 +1068,11 @@ int dse5400_escl_serve(dse5400 *s, const dse5400_escl_options *o)
         if (dfd >= 0) { FD_SET(dfd, &rf); if (dfd > maxfd) maxfd = dfd; }
 #endif
         struct timeval tv = { g.watch_button ? 1 : 3, 0 };
-        if (select(maxfd + 1, &rf, NULL, NULL, &tv) < 0) { if (errno == EINTR) continue; break; }
+        if (select(maxfd + 1, &rf, NULL, NULL, &tv) < 0) {
+            if (o->should_stop && o->should_stop(o->stop_ud)) break;
+            if (errno == EINTR) continue;
+            break;
+        }
 #ifdef __APPLE__
         if (dfd >= 0 && FD_ISSET(dfd, &rf)) DNSServiceProcessResult(sd);
 #endif

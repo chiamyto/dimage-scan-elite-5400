@@ -9,6 +9,7 @@ on:
 jobs:
   linux-test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Build and test (Linux)
@@ -20,6 +21,7 @@ jobs:
 
   macos-build:
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Universal macOS 14+ build and test

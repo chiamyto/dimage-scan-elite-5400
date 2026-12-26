@@ -1226,6 +1226,7 @@ static int cmd_serve(dse5400 *s, int fw_check, int argc, char **argv)
     eo.icc_n = g_icc_n;
     eo.icc_n_len = g_icc_n_len;
     eo.on_open = serve_on_open;
+    eo.should_stop = is_cancelled;
 
     for (int k = 1; k < argc; k++) {
         if (!strcmp(argv[k], "--port") && k + 1 < argc) eo.port = atoi(argv[++k]);

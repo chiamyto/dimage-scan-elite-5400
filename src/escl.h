@@ -21,6 +21,8 @@ typedef struct {
     /* shared mode: s == NULL; server opens USB scanner only while scanning/polling */
     void (*on_open)(dse5400 *s, void *ud);
     void *ud;
+    int (*should_stop)(void *ud);
+    void *stop_ud;
 } dse5400_escl_options;
 
 /* Runs until terminated. s: open scanner or NULL for shared mode. */

@@ -164,11 +164,18 @@ check probe-s5-reg-stats grep -q "IR registration:" "$OUT/probe-s5.log"
 # --- AirScan/eSCL server smoke check (--watch-button startup + capabilities)
 DSE5400_SUPPORT_DIR="$OUT/escl-sup" "$BIN" --sim -q serve --port 18099 --local --watch-button >"$OUT/escl.log" 2>&1 &
 SPID=$!
-sleep 0.5
 if $PY - <<'PYEOF'
-import urllib.request
-body = urllib.request.urlopen('http://localhost:18099/eSCL/ScannerCapabilities', timeout=3).read().decode()
-assert '5400' in body and 'ScannerCapabilities' in body, body[:200]
+import time, urllib.request
+last = None
+for _ in range(20):
+    try:
+        body = urllib.request.urlopen('http://localhost:18099/eSCL/ScannerCapabilities', timeout=2).read().decode()
+        assert '5400' in body and 'ScannerCapabilities' in body, body[:200]
+        raise SystemExit(0)
+    except Exception as e:
+        last = e
+        time.sleep(0.25)
+raise last
 PYEOF
 then
     echo "ok   escl-serve-smoke"; pass=$((pass+1))
