@@ -2,7 +2,7 @@
  * grain, blurred by a known gaussian.  The measured blur must match, the
  * result must be closer to the sharp picture than the blurred one, and a
  * sharp picture must be left alone. */
-#include "dsd4.h"
+#include "dse5400.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -43,7 +43,7 @@ static void blur(const float *in, float *out, double s)
 }
 
 /* rms difference of img to the sharp picture, central area */
-static double rms(const dsd4_image *im, const float *sharp)
+static double rms(const dse5400_image *im, const float *sharp)
 {
     double s = 0;
     long n = 0;
@@ -56,7 +56,7 @@ static double rms(const dsd4_image *im, const float *sharp)
     return sqrt(s / n);
 }
 
-static void make(dsd4_image *im, const float *pic, double sigma)
+static void make(dse5400_image *im, const float *pic, double sigma)
 {
     float *b = malloc((size_t)W * H * sizeof *b);
     if (sigma > 0) blur(pic, b, sigma); else memcpy(b, pic, (size_t)W * H * sizeof *b);
@@ -92,14 +92,14 @@ static long first_diff(const char *a, const char *b, long *size)
 }
 
 /* deblur of a DNG: applied, samples changed, everything before them identical */
-static int dng_case(dsd4_image *im, const char *dir, int float_bits)
+static int dng_case(dse5400_image *im, const char *dir, int float_bits)
 {
     char a[1024], b[1024];
     snprintf(a, sizeof a, "%s/deblur-in-%d.dng", dir, float_bits);
     snprintf(b, sizeof b, "%s/deblur-out-%d.dng", dir, float_bits);
-    dsd4_deblur_info di;
+    dse5400_deblur_info di;
     long size;
-    if (dsd4_write_dng(im, a, float_bits, NULL, 0) || dsd4_deblur_dng(a, b, DSD4_DEBLUR_HIGH, DSD4_TONE_LINEAR, &di))
+    if (dse5400_write_dng(im, a, float_bits, NULL, 0) || dse5400_deblur_dng(a, b, DSE5400_DEBLUR_HIGH, DSE5400_TONE_LINEAR, &di))
         return 1;
     long d = first_diff(a, b, &size);
     const long pix = (long)W * H * 3 * (im->bits == 32 && float_bits ? float_bits / 8 : 2);
@@ -118,11 +118,11 @@ int main(int argc, char **argv)
         for (int x = 0; x < W; x++) pic[y * W + x] = (float)(tone[(y / B) * (W / B) + x / B] * 0.9);
     int fail = 0;
 
-    dsd4_image im;
-    dsd4_deblur_info di;
+    dse5400_image im;
+    dse5400_deblur_info di;
     make(&im, pic, 3.0);
     double before = rms(&im, pic);
-    int r = dsd4_deblur(&im, DSD4_DEBLUR_HIGH, DSD4_TONE_LINEAR, &di);
+    int r = dse5400_deblur(&im, DSE5400_DEBLUR_HIGH, DSE5400_TONE_LINEAR, &di);
     double after = rms(&im, pic);
     /* gaussian 3 px, less the 1 px the scanner keeps: 2.8 px */
     printf("     deblur: blur 3.0 px measured %.2f (beyond the scanner's: 2.83); rms to sharp %.4f -> %.4f\n",
@@ -131,19 +131,19 @@ int main(int argc, char **argv)
     else printf("ok   deblur-measures-blur\n");
     if (!(after < 0.88 * before)) { printf("FAIL deblur-sharpens\n"); fail++; }
     else printf("ok   deblur-sharpens\n");
-    dsd4_image_free(&im);
+    dse5400_image_free(&im);
 
     /* the same through DNG files, 16-bit and half float */
     make(&im, pic, 3.0);
     int bad = dng_case(&im, dir, 0);
-    dsd4_image f = im;
+    dse5400_image f = im;
     f.bits = 32;
     f.stride = (size_t)W * 12;
     f.data = malloc(f.stride * H);
     for (int i = 0; i < W * H * 3; i++) ((float *)f.data)[i] = ((uint16_t *)im.data)[i] / 65535.0f;
     bad |= dng_case(&f, dir, 16);
     free(f.data);
-    dsd4_image_free(&im);
+    dse5400_image_free(&im);
     if (bad) { printf("FAIL deblur-dng-only-samples\n"); fail++; }
     else printf("ok   deblur-dng-only-samples\n");
 
@@ -171,7 +171,7 @@ int main(int argc, char **argv)
                 for (int i = -rr; i <= rr; i++) { int yy = y + i < 0 ? 0 : y + i >= FH ? FH - 1 : y + i; a += k[i + rr] * t[yy * FW + x]; }
                 bl[y * FW + x] = (float)a;
             }
-        dsd4_image fr = { 0 };
+        dse5400_image fr = { 0 };
         fr.width = FW; fr.height = FH; fr.channels = 3; fr.bits = 16; fr.dpi = 3200; fr.stride = (size_t)FW * 6;
         fr.data = malloc(fr.stride * FH);
         for (int i = 0; i < FW * FH; i++)
@@ -179,7 +179,7 @@ int main(int argc, char **argv)
                 double v = bl[i] * (1 + 0.02 * nrand()) * 65535;
                 ((uint16_t *)fr.data)[i * 3 + c] = (uint16_t)(v < 0 ? 0 : v > 65535 ? 65535 : v + 0.5);
             }
-        dsd4_deblur(&fr, DSD4_DEBLUR_HIGH, DSD4_TONE_LINEAR, &di);
+        dse5400_deblur(&fr, DSE5400_DEBLUR_HIGH, DSE5400_TONE_LINEAR, &di);
         double em = 0, ee = 0;
         long nm = 0, ne = 0;
         for (int y = 64; y < FH - 64; y++)
@@ -192,18 +192,18 @@ int main(int argc, char **argv)
         printf("     full-width frame: error to sharp, middle %.4f, right 48 px %.4f\n", em, ee);
         if (!di.applied || !(ee < 1.5 * em)) { printf("FAIL deblur-frame-edge\n"); fail++; }
         else printf("ok   deblur-frame-edge\n");
-        dsd4_image_free(&fr);
+        dse5400_image_free(&fr);
         free(fp); free(bl); free(t);
     }
 
     make(&im, pic, 0.6);
     uint16_t *copy = malloc(im.stride * H);
     memcpy(copy, im.data, im.stride * H);
-    r = dsd4_deblur(&im, DSD4_DEBLUR_HIGH, DSD4_TONE_LINEAR, &di);
+    r = dse5400_deblur(&im, DSE5400_DEBLUR_HIGH, DSE5400_TONE_LINEAR, &di);
     printf("     sharp picture: measured %.2f px, %s\n", di.sigma, di.applied ? "deblurred" : "unchanged");
     if (r || di.applied || memcmp(copy, im.data, im.stride * H)) { printf("FAIL deblur-leaves-sharp\n"); fail++; }
     else printf("ok   deblur-leaves-sharp\n");
-    dsd4_image_free(&im);
+    dse5400_image_free(&im);
     free(copy);
     free(pic);
     return fail != 0;

@@ -10,7 +10,7 @@
  * near-horizontal edge the MTF along the carriage (y).  Both include the
  * pixel aperture, the lens and focus: everything the scanner does to film.
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -24,7 +24,7 @@
 #define MAX_DEG 20.0
 #define MIN_RUN 256   /* rows of straight edge needed (a notch is not enough) */
 
-static inline float px(const dsd4_image *im, int x, int y, int c)
+static inline float px(const dse5400_image *im, int x, int y, int c)
 {
     const uint8_t *row = im->data + (size_t)y * im->stride;
     const size_t i = (size_t)x * im->channels + (im->channels == 3 ? c : 0);
@@ -33,7 +33,7 @@ static inline float px(const dsd4_image *im, int x, int y, int c)
 }
 
 /* green (or gray), transposed for the near-horizontal edge */
-static inline float at(const dsd4_image *im, int t, int u, int v, int c)
+static inline float at(const dse5400_image *im, int t, int u, int v, int c)
 {
     return t ? px(im, v, u, c) : px(im, u, v, c);
 }
@@ -50,10 +50,10 @@ static uint32_t rnd(void)
 /* One edge direction.  t = 0: near-vertical edge, positions u = x along rows
  * v = y; t = 1: near-horizontal, u = y along columns v = x.  Finds the
  * longest straight slanted edge, fits u = a + b v, and returns its MTF per
- * channel (0 .. 1 cycles/pixel in DSD4_MTF_BINS steps) and the v range used. */
+ * channel (0 .. 1 cycles/pixel in DSE5400_MTF_BINS steps) and the v range used. */
 static double g_cu, g_cv; /* centre of the last edge measured (u, v) */
 
-static int measure_dir(const dsd4_image *im, int t, double mtf[3][DSD4_MTF_BINS], int *v0, int *v1,
+static int measure_dir(const dse5400_image *im, int t, double mtf[3][DSE5400_MTF_BINS], int *v0, int *v1,
                        double *slant_deg, int seg, int nseg)
 {
     const int U = t ? im->height : im->width, V = t ? im->width : im->height;
@@ -70,7 +70,7 @@ static int measure_dir(const dsd4_image *im, int t, double mtf[3][DSD4_MTF_BINS]
     const float thr = 0.25f * gmax;
     size_t cap = 1 << 16, n = 0;
     pt_t *p = malloc(cap * sizeof *p);
-    if (!p) return DSD4_ERR_NOMEM;
+    if (!p) return DSE5400_ERR_NOMEM;
     for (int v = 2; v < V - 2; v++)
         for (int u = 2; u < U - 2; u++) {
             float d0 = fabsf(at(im, t, u, v, g) - at(im, t, u - 1, v, g));
@@ -83,7 +83,7 @@ static int measure_dir(const dsd4_image *im, int t, double mtf[3][DSD4_MTF_BINS]
             float pos = u + 0.5f + (c - a) / (2 * (a + b + c) + 1e-9f);
             if (n == cap) {
                 pt_t *q = realloc(p, (cap *= 2) * sizeof *p);
-                if (!q) { free(p); return DSD4_ERR_NOMEM; }
+                if (!q) { free(p); return DSE5400_ERR_NOMEM; }
                 p = q;
             }
             p[n++] = (pt_t){ pos, (float)v };
@@ -144,7 +144,7 @@ static int measure_dir(const dsd4_image *im, int t, double mtf[3][DSD4_MTF_BINS]
 #define EDGE_U(v) (q0 + q1 * ((v) - vm) + q2 * ((v) - vm) * ((v) - vm))
 #define EDGE_SLOPE(v) (q1 + 2 * q2 * ((v) - vm))
     unsigned char *row = calloc((size_t)V, 1);
-    if (!row) { free(p); return DSD4_ERR_NOMEM; }
+    if (!row) { free(p); return DSE5400_ERR_NOMEM; }
     for (size_t i = 0; i < n; i++)
         if (fabs(p[i].u - EDGE_U(p[i].v)) < 0.75) row[(int)p[i].v] = 1;
     free(p);
@@ -222,8 +222,8 @@ static int measure_dir(const dsd4_image *im, int t, double mtf[3][DSD4_MTF_BINS]
         double z = 0;
         for (int b = 0; b < NB; b++) z += lsf[b];
         if (!(z > 0)) return -1;
-        for (int k = 0; k < DSD4_MTF_BINS; k++) {
-            const double f = (double)k / (DSD4_MTF_BINS - 1); /* cycles per pixel */
+        for (int k = 0; k < DSE5400_MTF_BINS; k++) {
+            const double f = (double)k / (DSE5400_MTF_BINS - 1); /* cycles per pixel */
             double re = 0, im_ = 0;
             for (int b = 0; b < NB; b++) {
                 double ph = 2 * M_PI * f * (b - cen) / OS;
@@ -244,9 +244,9 @@ static int measure_dir(const dsd4_image *im, int t, double mtf[3][DSD4_MTF_BINS]
 /* frequency (cycles/pixel) where the MTF first falls to 0.5 */
 static double mtf50(const double *m)
 {
-    for (int k = 1; k < DSD4_MTF_BINS; k++)
+    for (int k = 1; k < DSE5400_MTF_BINS; k++)
         if (m[k] < 0.5) {
-            double f0 = (double)(k - 1) / (DSD4_MTF_BINS - 1), f1 = (double)k / (DSD4_MTF_BINS - 1);
+            double f0 = (double)(k - 1) / (DSE5400_MTF_BINS - 1), f1 = (double)k / (DSE5400_MTF_BINS - 1);
             return f0 + (m[k - 1] - 0.5) / (m[k - 1] - m[k]) * (f1 - f0);
         }
     return 1;
@@ -256,8 +256,8 @@ static double mtf50(const double *m)
 static double gauss_sigma(const double *m)
 {
     double sw = 0, s = 0;
-    for (int k = 1; k < DSD4_MTF_BINS; k++) {
-        const double f = (double)k / (DSD4_MTF_BINS - 1);
+    for (int k = 1; k < DSE5400_MTF_BINS; k++) {
+        const double f = (double)k / (DSE5400_MTF_BINS - 1);
         if (m[k] < 0.15 || m[k] >= 0.98) continue;
         double s2 = -log(m[k]) / (2 * M_PI * M_PI * f * f), w = m[k];
         s += w * s2;
@@ -266,11 +266,11 @@ static double gauss_sigma(const double *m)
     return sw > 0 ? sqrt(s / sw) : 0;
 }
 
-int dsd4_measure_edge_mtf(const dsd4_image *im, dsd4_mtf_profile *pr, FILE *report)
+int dse5400_measure_edge_mtf(const dse5400_image *im, dse5400_mtf_profile *pr, FILE *report)
 {
     memset(pr, 0, sizeof *pr);
-    if (im->bits != 8 && im->bits != 16 && im->bits != 32) return DSD4_ERR_PARAM;
-    if (im->width < 96 || im->height < 96) return DSD4_ERR_PARAM;
+    if (im->bits != 8 && im->bits != 16 && im->bits != 32) return DSE5400_ERR_PARAM;
+    if (im->width < 96 || im->height < 96) return DSE5400_ERR_PARAM;
     pr->dpi = im->dpi;
     pr->measured[0] = pr->measured[1] = 0;
     pr->samples = 1;
@@ -280,7 +280,7 @@ int dsd4_measure_edge_mtf(const dsd4_image *im, dsd4_mtf_profile *pr, FILE *repo
         int v0, v1;
         double slant;
         int r = measure_dir(im, t, pr->mtf[t], &v0, &v1, &slant, 0, 1);
-        if (r == DSD4_ERR_NOMEM) return r;
+        if (r == DSE5400_ERR_NOMEM) return r;
         if (r) {
             if (report) fprintf(report, "  %s: no slanted edge found (turn the blade %g-%g degrees)\n", dn[t], MIN_DEG, MAX_DEG);
             continue;
@@ -290,7 +290,7 @@ int dsd4_measure_edge_mtf(const dsd4_image *im, dsd4_mtf_profile *pr, FILE *repo
         const int g = im->channels == 3 ? 1 : 0;
         pr->mtf50[t] = mtf50(pr->mtf[t][g]);
         pr->sigma[t] = gauss_sigma(pr->mtf[t][g]);
-        const int ny = (DSD4_MTF_BINS - 1) / 2;
+        const int ny = (DSE5400_MTF_BINS - 1) / 2;
         pr->nyquist[t] = pr->mtf[t][g][ny];
         if (report) {
             const double lpmm = im->dpi > 0 ? im->dpi / 25.4 : 0;
@@ -305,7 +305,7 @@ int dsd4_measure_edge_mtf(const dsd4_image *im, dsd4_mtf_profile *pr, FILE *repo
             double part[3];
             int ok = 1;
             for (int sgi = 0; sgi < 3 && ok; sgi++) {
-                double m3[3][DSD4_MTF_BINS];
+                double m3[3][DSE5400_MTF_BINS];
                 int a, b;
                 double sl;
                 ok = !measure_dir(im, t, m3, &a, &b, &sl, sgi, 3);
@@ -324,16 +324,16 @@ int dsd4_measure_edge_mtf(const dsd4_image *im, dsd4_mtf_profile *pr, FILE *repo
         if (report) fprintf(report, "  only one edge: %s taken to be the same\n", dn[!have]);
     }
     pr->valid = found != 0;
-    return found ? DSD4_OK : DSD4_ERR_PARAM;
+    return found ? DSE5400_OK : DSE5400_ERR_PARAM;
 }
 
 /* ---------------------------------------------------------- profile file */
 
-int dsd4_mtf_write(const dsd4_mtf_profile *pr, const char *path)
+int dse5400_mtf_write(const dse5400_mtf_profile *pr, const char *path)
 {
     FILE *f = fopen(path, "w");
-    if (!f) return DSD4_ERR_IO;
-    fprintf(f, "# dsd4 scanner MTF (slanted edge): 0..1 cycles/pixel in %d steps\n", DSD4_MTF_BINS);
+    if (!f) return DSE5400_ERR_IO;
+    fprintf(f, "# dse5400 scanner MTF (slanted edge): 0..1 cycles/pixel in %d steps\n", DSE5400_MTF_BINS);
     fprintf(f, "dpi=%d\nsamples=%d\nfocus=%d\nmeasured_x=%d\nmeasured_y=%d\n", pr->dpi, pr->samples, pr->focus,
             pr->measured[0], pr->measured[1]);
     static const char *dn[2] = { "x", "y" }, *cn[3] = { "r", "g", "b" };
@@ -342,15 +342,15 @@ int dsd4_mtf_write(const dsd4_mtf_profile *pr, const char *path)
                 pr->nyquist[t]);
         for (int c = 0; c < 3; c++) {
             fprintf(f, "%s_%s=", dn[t], cn[c]);
-            for (int k = 0; k < DSD4_MTF_BINS; k++) fprintf(f, "%s%.5f", k ? " " : "", pr->mtf[t][c][k]);
+            for (int k = 0; k < DSE5400_MTF_BINS; k++) fprintf(f, "%s%.5f", k ? " " : "", pr->mtf[t][c][k]);
             fputc('\n', f);
         }
     }
     int ok = !ferror(f);
-    return fclose(f) == 0 && ok ? DSD4_OK : DSD4_ERR_IO;
+    return fclose(f) == 0 && ok ? DSE5400_OK : DSE5400_ERR_IO;
 }
 
-static int mtf_parse(FILE *f, dsd4_mtf_profile *pr)
+static int mtf_parse(FILE *f, dse5400_mtf_profile *pr)
 {
     memset(pr, 0, sizeof *pr);
     char line[4096];
@@ -378,41 +378,41 @@ static int mtf_parse(FILE *f, dsd4_mtf_profile *pr)
                 if (strcmp(line, key)) continue;
                 char *s = v;
                 int k = 0;
-                for (; k < DSD4_MTF_BINS; k++) {
+                for (; k < DSE5400_MTF_BINS; k++) {
                     char *e;
                     pr->mtf[t][c][k] = strtod(s, &e);
                     if (e == s) break;
                     s = e;
                 }
-                if (k == DSD4_MTF_BINS) got |= 1 << (t * 3 + c);
+                if (k == DSE5400_MTF_BINS) got |= 1 << (t * 3 + c);
             }
         }
     }
     pr->valid = got == 0x3f && pr->dpi > 0;
-    return pr->valid ? DSD4_OK : DSD4_ERR_PARAM;
+    return pr->valid ? DSE5400_OK : DSE5400_ERR_PARAM;
 }
 
-int dsd4_mtf_read(const char *path, dsd4_mtf_profile *pr)
+int dse5400_mtf_read(const char *path, dse5400_mtf_profile *pr)
 {
     memset(pr, 0, sizeof *pr);
     FILE *f = fopen(path, "r");
-    if (!f) return DSD4_ERR_IO;
+    if (!f) return DSE5400_ERR_IO;
     int r = mtf_parse(f, pr);
     fclose(f);
     return r;
 }
 
-int dsd4_mtf_default(int multi, dsd4_mtf_profile *pr)
+int dse5400_mtf_default(int multi, dse5400_mtf_profile *pr)
 {
-    const char *t = multi ? dsd4i_default_mtf_multi : dsd4i_default_mtf_1x;
+    const char *t = multi ? dse5400i_default_mtf_multi : dse5400i_default_mtf_1x;
     FILE *f = fmemopen((void *)t, strlen(t), "r");
-    if (!f) return DSD4_ERR_NOMEM;
+    if (!f) return DSE5400_ERR_NOMEM;
     int r = mtf_parse(f, pr);
     fclose(f);
     return r;
 }
 
-void dsd4_mtf_merge(dsd4_mtf_profile *pr, const dsd4_mtf_profile *old)
+void dse5400_mtf_merge(dse5400_mtf_profile *pr, const dse5400_mtf_profile *old)
 {
     if (!old->valid || old->dpi != pr->dpi || (old->samples > 1) != (pr->samples > 1)) return;
     for (int t = 0; t < 2; t++)
@@ -427,9 +427,9 @@ void dsd4_mtf_merge(dsd4_mtf_profile *pr, const dsd4_mtf_profile *old)
 
 /* where the longest slanted edge of direction t is: its centre (x, y) and
  * length; -1 if none */
-int dsd4_find_edge(const dsd4_image *im, int t, double *x, double *y, int *len)
+int dse5400_find_edge(const dse5400_image *im, int t, double *x, double *y, int *len)
 {
-    double m[3][DSD4_MTF_BINS], sl;
+    double m[3][DSE5400_MTF_BINS], sl;
     int v0, v1;
     if (measure_dir(im, t, m, &v0, &v1, &sl, 0, 1)) return -1;
     *x = t ? g_cv : g_cu;
@@ -439,9 +439,9 @@ int dsd4_find_edge(const dsd4_image *im, int t, double *x, double *y, int *len)
 }
 
 /* MTF50, Nyquist and gaussian sigma of direction t from its curves */
-void dsd4i_mtf_stats(dsd4_mtf_profile *pr, int t)
+void dse5400i_mtf_stats(dse5400_mtf_profile *pr, int t)
 {
     pr->mtf50[t] = mtf50(pr->mtf[t][1]);
     pr->sigma[t] = gauss_sigma(pr->mtf[t][1]);
-    pr->nyquist[t] = pr->mtf[t][1][(DSD4_MTF_BINS - 1) / 2];
+    pr->nyquist[t] = pr->mtf[t][1][(DSE5400_MTF_BINS - 1) / 2];
 }

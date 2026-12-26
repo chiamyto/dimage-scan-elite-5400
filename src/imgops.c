@@ -2,10 +2,9 @@
  * Image helpers shared by deblur and enhance: float planes (row-major,
  * w x h), mirrored edges; FFT tiles with cross-faded blending.
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 #include "imgops.h"
 
-#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,9 +46,7 @@ int io_cmp_f(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* 5x5 median: removes dust specks and hairs, which are sharp (on the film,
- * not in the photograph): they would make the picture look sharper than it
- * is, and ring if deconvolved.  Rows in parallel. */
+/* 5x5 median: removes dust specks and hairs. Rows in parallel. */
 typedef struct { const float *in; float *out; int w, h; } med_t;
 
 static void median5_row(void *ctx, size_t row)
@@ -58,26 +55,24 @@ static void median5_row(void *ctx, size_t row)
     const float *in = m->in;
     const int w = m->w, h = m->h, y = (int)row;
     float *out = m->out;
-    {
-        for (int x = 0; x < w; x++) {
-            float v[25];
-            int n = 0;
-            for (int j = -2; j <= 2; j++)
-                for (int i = -2; i <= 2; i++) {
-                    float a = in[(size_t)io_mirror(y + j, h) * w + io_mirror(x + i, w)];
-                    int k = n++;
-                    while (k > 0 && v[k - 1] > a) { v[k] = v[k - 1]; k--; }
-                    v[k] = a;
-                }
-            out[(size_t)y * w + x] = v[12];
-        }
+    for (int x = 0; x < w; x++) {
+        float v[25];
+        int n = 0;
+        for (int j = -2; j <= 2; j++)
+            for (int i = -2; i <= 2; i++) {
+                float a = in[(size_t)io_mirror(y + j, h) * w + io_mirror(x + i, w)];
+                int k = n++;
+                while (k > 0 && v[k - 1] > a) { v[k] = v[k - 1]; k--; }
+                v[k] = a;
+            }
+        out[(size_t)y * w + x] = v[12];
     }
 }
 
 void io_median5(const float *in, float *out, int w, int h)
 {
     med_t m = { in, out, w, h };
-    dispatch_apply_f((size_t)h, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), &m, median5_row);
+    dse5400_parallel_for((size_t)h, &m, median5_row);
 }
 
 /* running min or max over a (2r+1)^2 window, separable; mirrored edges */
@@ -114,16 +109,12 @@ void io_tile_load(const float *p, int w, int h, int x0, int y0, int n, float *ou
         for (int x = 0; x < n; x++) out[y * n + x] = p[(size_t)io_mirror(y0 + y, h) * w + io_mirror(x0 + x, w)];
 }
 
-/* add an n x n tile (with pad px of context on each side) into acc/wsum:
- * weight 1 in the middle, ramps over pad/2 each side so that neighbouring
- * tiles (stride n - 2 pad) cross-fade */
+/* add an n x n tile (with pad px of context on each side) into acc/wsum */
 void io_tile_blend(float *acc, float *wsum, int w, int h, int x0, int y0, int n, int pad, const float *t,
-                   dispatch_semaphore_t lock)
+                   io_lock_t lock)
 {
-    /* tiles must reach at least pad - ramp past an image edge (callers keep
-     * pad of mirrored margin there), so edge pixels always have weight */
     const int ramp = pad / 2;
-    dispatch_semaphore_wait(lock, DISPATCH_TIME_FOREVER);
+    io_lock_wait(lock);
     for (int y = pad - ramp; y < n - pad + ramp; y++) {
         const int iy = y0 + y;
         if (iy < 0 || iy >= h) continue;
@@ -139,5 +130,5 @@ void io_tile_blend(float *acc, float *wsum, int w, int h, int x0, int y0, int n,
             wsum[o] += wx * wy;
         }
     }
-    dispatch_semaphore_signal(lock);
+    io_lock_signal(lock);
 }

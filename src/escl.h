@@ -1,30 +1,29 @@
 /* AirScan (eSCL) bridge for macOS Image Capture / Preview. */
-#ifndef DSD4_ESCL_H
-#define DSD4_ESCL_H
+#ifndef DSE5400_ESCL_H
+#define DSE5400_ESCL_H
 
-#include "dsd4.h"
+#include "dse5400.h"
 
-typedef void (*dsd4_escl_log_fn)(const char *msg);
+typedef void (*dse5400_escl_log_fn)(const char *msg);
 
 typedef struct {
     int port;               /* default 8090 */
     const char *name;       /* Bonjour service name */
-    dsd4_film film;         /* initial film type */
+    dse5400_film film;      /* initial film type */
     int localhost_only;     /* bind to loopback and advertise on this Mac only */
-    dsd4_escl_log_fn log;
-    const void *icc;        /* scanner input profile for linear positives */
+    int watch_button;       /* poll Quick Scan button (0xA1) under scanner_lock + usb.lock LOCK_NB */
+    const char *button_cmd; /* optional shell command run when Quick Scan button is pressed */
+    dse5400_escl_log_fn log;
+    const void *icc;        /* scanner input profile for linear positives (MLTF5400p.icc) */
     size_t icc_len;
-    const void *icc_n;      /* Nega Input profile for Minolta-processed colour negatives */
+    const void *icc_n;      /* Nega Input profile for Minolta-processed colour negatives (MLTF5400n.icc) */
     size_t icc_n_len;
-    /* shared mode: s == NULL; the server opens the USB scanner only while it
-     * scans and advertises itself only while the scanner is attached, so the
-     * menu / command line can use the scanner the rest of the time */
-    void (*on_open)(dsd4 *s, void *ud); /* configure a freshly opened scanner (logging...) */
+    /* shared mode: s == NULL; server opens USB scanner only while scanning/polling */
+    void (*on_open)(dse5400 *s, void *ud);
     void *ud;
-} dsd4_escl_options;
+} dse5400_escl_options;
 
-/* Runs forever (until the process is terminated).  s: an already open scanner
- * (kept open), or NULL for shared mode. */
-int dsd4_escl_serve(dsd4 *s, const dsd4_escl_options *o);
+/* Runs until terminated. s: open scanner or NULL for shared mode. */
+int dse5400_escl_serve(dse5400 *s, const dse5400_escl_options *o);
 
 #endif

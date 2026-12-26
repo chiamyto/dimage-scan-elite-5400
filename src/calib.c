@@ -74,6 +74,8 @@ void cal_dark_shading(dse5400 *s, const uint8_t fmt[CAL_FMT_LEN], uint32_t count
     }
     if (s->is16)
         for (unsigned i = 0; i < ch; i++) t[i] = (uint16_t)(t[i] << 8);
+    if (s->cal_mode == 3)
+        for (unsigned i = 0; i < ch; i++) t[i] = 0x10;
     for (uint32_t i = 0; i < count; i++) {
         uint16_t tt = t[i % ch];
         dark[i] = tt < dark[i] ? (uint16_t)(dark[i] - tt) : 0;

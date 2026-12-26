@@ -2,10 +2,10 @@
  * Sub-pixel registration between scan passes: FFT helpers, phase
  * correlation and a Lucas-Kanade refinement on image tiles, and a fit of
  * the displacement model dx = a + m*(x - xc), dy = b + m*(y - yc).
- * Used by "dsd4 research" to measure what multi-pass super-resolution
+ * Used by "dse5400 research" to measure what multi-pass super-resolution
  * could gain on this scanner.
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 #include "superres.h"
 
 #include <math.h>
@@ -155,7 +155,7 @@ int sr_fit_line(const double *u, const double *v, const double *w, int n, double
 }
 
 /* green (or the only) channel of a float image as a plane */
-int sr_plane_from_image(const dsd4_image *im, sr_plane *p)
+int sr_plane_from_image(const dse5400_image *im, sr_plane *p)
 {
     if (im->bits != 32) return -1;
     p->w = im->width;

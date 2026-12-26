@@ -514,7 +514,7 @@ typedef struct { uint16_t margin; double t[14]; } ae_window;
 static int ae_window_for(ae_window *w, uint32_t product)
 {
     switch (product) {
-    case 3: case 4: case 8: case 9: case 11: case 12: break;
+    case 3: case 4: case 8: case 9: case 11: break;
     default: return -1;
     }
     w->margin = 0x14;

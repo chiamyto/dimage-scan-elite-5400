@@ -3,14 +3,14 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>org.dsd4.airscan</string>
-    <!-- Image Capture bridge: listed only while the scanner is plugged in;
-         opens it only while scanning, so the dsd4 menu still works -->
+    <string>org.dse5400.airscan</string>
+    <!-- Image Capture / eSCL bridge for Minolta DiMAGE Scan Elite 5400 (FS-V4).
+         Uses advisory usb.lock so CLI commands and --watch-button coexist safely. -->
     <key>ProgramArguments</key>
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>mkdir -p "$HOME/Library/Logs"; exec "@BIN@" serve --local 2>>"$HOME/Library/Logs/dsd4.log"</string>
+        <string>mkdir -p "$HOME/Library/Logs"; exec "@BIN@" serve --local --watch-button 2>>"$HOME/Library/Logs/dse5400.log"</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

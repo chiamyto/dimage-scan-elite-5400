@@ -6,7 +6,7 @@
  *   denoise low:  flat-area noise not above the input, colour noise down
  *   denoise high: flat-area noise down by at least 30 %
  *   nothing on:   the image is untouched; 4000 dpi: the size is x1.25 */
-#include "dsd4.h"
+#include "dse5400.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -51,7 +51,7 @@ static void blur(float *p)
 
 /* film: left half an opaque slanted edge (blade), right half flat; grain on
  * all of it; then the scanner (blur, sensor noise); 16-bit RGB */
-static void make(dsd4_image *im, double grain, double sensor)
+static void make(dse5400_image *im, double grain, double sensor)
 {
     const double th = 5 * M_PI / 180;
     float *pl[3];
@@ -82,16 +82,16 @@ static void make(dsd4_image *im, double grain, double sensor)
     for (int c = 0; c < 3; c++) free(pl[c]);
 }
 
-static dsd4_image copy(const dsd4_image *a)
+static dse5400_image copy(const dse5400_image *a)
 {
-    dsd4_image b = *a;
+    dse5400_image b = *a;
     b.data = malloc(a->stride * a->height);
     memcpy(b.data, a->data, a->stride * a->height);
     return b;
 }
 
 /* rms of green, and of red - green, in the flat area minus its mean */
-static void flat_noise(const dsd4_image *im, double *g, double *rg)
+static void flat_noise(const dse5400_image *im, double *g, double *rg)
 {
     double s = 0, s2 = 0, t = 0, t2 = 0;
     long n = 0;
@@ -107,12 +107,12 @@ static void flat_noise(const dsd4_image *im, double *g, double *rg)
 }
 
 /* MTF50 of the edge (left half only); curve (or NULL) gets the green MTF */
-static double edge_mtf(const dsd4_image *im, double *curve)
+static double edge_mtf(const dse5400_image *im, double *curve)
 {
-    dsd4_image l = *im;
+    dse5400_image l = *im;
     l.width = im->width / 2;
-    dsd4_mtf_profile pr;
-    if (dsd4_measure_edge_mtf(&l, &pr, NULL)) return -1;
+    dse5400_mtf_profile pr;
+    if (dse5400_measure_edge_mtf(&l, &pr, NULL)) return -1;
     if (curve) memcpy(curve, pr.mtf[0][1], sizeof pr.mtf[0][1]);
     return pr.mtf50[0];
 }
@@ -122,14 +122,14 @@ int main(void)
 {
     int fail = 0;
     /* calibration: a clean blurred edge (no grain, no noise) */
-    dsd4_image cal;
+    dse5400_image cal;
     make(&cal, 0, 0);
-    dsd4_image half = cal;
+    dse5400_image half = cal;
     half.width = W / 2;
-    dsd4_mtf_profile mtf;
-    if (dsd4_measure_edge_mtf(&half, &mtf, NULL)) { printf("FAIL enhance (calibration)\n"); return 1; }
-    dsd4_image_free(&cal);
-    dsd4_noise_profile np;
+    dse5400_mtf_profile mtf;
+    if (dse5400_measure_edge_mtf(&half, &mtf, NULL)) { printf("FAIL enhance (calibration)\n"); return 1; }
+    dse5400_image_free(&cal);
+    dse5400_noise_profile np;
     memset(&np, 0, sizeof np);
     np.valid = 1;
     np.levels = 2;
@@ -137,21 +137,21 @@ int main(void)
         np.mean[c][0] = 0.9; np.mean[c][1] = 0.01;
         np.var[c][0] = np.var[c][1] = SENSOR * SENSOR;
     }
-    for (int k = 0; k < DSD4_NPS_BINS; k++) np.shape_x[k] = np.shape_y[k] = 1;
+    for (int k = 0; k < DSE5400_NPS_BINS; k++) np.shape_x[k] = np.shape_y[k] = 1;
 
-    dsd4_image in;
+    dse5400_image in;
     make(&in, GRAIN, SENSOR);
-    double c0[DSD4_MTF_BINS], c1[DSD4_MTF_BINS];
+    double c0[DSE5400_MTF_BINS], c1[DSE5400_MTF_BINS];
     double m0 = edge_mtf(&in, c0), g0, rg0;
     flat_noise(&in, &g0, &rg0);
-    dsd4_enhance_params ep = { 1, DSD4_DENOISE_OFF, 0, &mtf, &np, 1, 0 };
-    dsd4_enhance_info ei;
+    dse5400_enhance_params ep = { 1, DSE5400_DENOISE_OFF, 0, &mtf, &np, 1, 0, 0.0 };
+    dse5400_enhance_info ei;
 
-    dsd4_image a = copy(&in);
-    int r = dsd4_enhance(&a, &ep, &ei);
+    dse5400_image a = copy(&in);
+    int r = dse5400_enhance(&a, &ep, &ei);
     double m1 = edge_mtf(&a, c1), g1, rg1;
     double peak = 0;
-    for (int k = 0; k < DSD4_MTF_BINS; k++) peak = c1[k] > peak ? c1[k] : peak;
+    for (int k = 0; k < DSE5400_MTF_BINS; k++) peak = c1[k] > peak ? c1[k] : peak;
     printf("     MTF at 0.1/0.2/0.3/0.4/0.5 cycles/px: %.2f %.2f %.2f %.2f %.2f -> %.2f %.2f %.2f %.2f %.2f (peak %.2f)\n",
            c0[6], c0[13], c0[19], c0[26], c0[32], c1[6], c1[13], c1[19], c1[26], c1[32], peak);
     if (!(peak < 1.15)) { printf("FAIL enhance-no-overshoot\n"); fail++; } else printf("ok   enhance-no-overshoot\n");
@@ -161,29 +161,29 @@ int main(void)
     if (r || !(m1 > 1.3 * m0)) { printf("FAIL enhance-sharpens\n"); fail++; } else printf("ok   enhance-sharpens\n");
     if (!(g1 < 1.25 * g0)) { printf("FAIL enhance-sharpen-spares-grain\n"); fail++; }
     else printf("ok   enhance-sharpen-spares-grain\n");
-    dsd4_image_free(&a);
+    dse5400_image_free(&a);
 
     ep.sharpen = 0;
-    ep.denoise = DSD4_DENOISE_LOW;
+    ep.denoise = DSE5400_DENOISE_LOW;
     a = copy(&in);
-    r = dsd4_enhance(&a, &ep, &ei);
+    r = dse5400_enhance(&a, &ep, &ei);
     double g2, rg2;
     flat_noise(&a, &g2, &rg2);
     printf("     denoise low: flat noise %.4f -> %.4f, colour %.4f -> %.4f (grain profiled from %.0f%% of the frame)\n", g0,
            g2, rg0, rg2, 100 * ei.flat_share);
     if (r || !(g2 <= g0) || !(rg2 < 0.85 * rg0)) { printf("FAIL enhance-denoise-low\n"); fail++; }
     else printf("ok   enhance-denoise-low\n");
-    dsd4_image_free(&a);
+    dse5400_image_free(&a);
 
-    ep.denoise = DSD4_DENOISE_HIGH;
+    ep.denoise = DSE5400_DENOISE_HIGH;
     a = copy(&in);
-    r = dsd4_enhance(&a, &ep, &ei);
+    r = dse5400_enhance(&a, &ep, &ei);
     double g3, rg3;
     flat_noise(&a, &g3, &rg3);
     printf("     denoise high: flat noise %.4f -> %.4f, colour %.4f -> %.4f\n", g0, g3, rg0, rg3);
     if (r || !(g3 < 0.7 * g0)) { printf("FAIL enhance-denoise-high\n"); fail++; }
     else printf("ok   enhance-denoise-high\n");
-    dsd4_image_free(&a);
+    dse5400_image_free(&a);
 
     /* a dense sky in a raw negative (low signal, soft clouds, grain), as wide
      * as a real frame: denoise must not leave bands where its patches meet,
@@ -191,7 +191,7 @@ int main(void)
      * even 0.3 % in raw is visible: no column may move by more than that. */
     {
         enum { SW = 3120, SH = 512 };
-        dsd4_image sky;
+        dse5400_image sky;
         memset(&sky, 0, sizeof sky);
         sky.width = SW; sky.height = SH; sky.channels = 3; sky.bits = 16; sky.dpi = 3200;
         sky.stride = (size_t)SW * 6;
@@ -206,9 +206,9 @@ int main(void)
                     ((uint16_t *)sky.data)[((size_t)y * SW + x) * 3 + c] = (uint16_t)(v * 65535 + 0.5);
                 }
             }
-        dsd4_image out = copy(&sky);
-        ep = (dsd4_enhance_params){ 0, DSD4_DENOISE_HIGH, 0, NULL, &np, 1, 0, 1 };
-        r = dsd4_enhance(&out, &ep, &ei);
+        dse5400_image out = copy(&sky);
+        ep = (dse5400_enhance_params){ 0, DSE5400_DENOISE_HIGH, 0, NULL, &np, 1, 0, 1 };
+        r = dse5400_enhance(&out, &ep, &ei);
         /* against the noise-free sky, over 9 columns (a band is wide; the
          * grain left in a single column's mean is not a band) */
         static double clean[SW], cin[SW], cout[SW];
@@ -235,41 +235,41 @@ int main(void)
                100 * wo, 100 * wi, SW - 1 - wx);
         if (r || !(wo < 0.003)) { printf("FAIL enhance-denoise-no-bands\n"); fail++; }
         else printf("ok   enhance-denoise-no-bands\n");
-        dsd4_image_free(&out);
-        dsd4_image_free(&sky);
+        dse5400_image_free(&out);
+        dse5400_image_free(&sky);
     }
 
     /* digital gain scales the sensor noise: 2x gain, 2x the noise assumed */
     {
-        dsd4_image g1 = copy(&in), g2 = copy(&in);
+        dse5400_image g1 = copy(&in), g2 = copy(&in);
         for (int c = 0; c < 3; c++) g2.digital_gain[c] = 2;
-        dsd4_enhance_info e1, e2;
-        ep = (dsd4_enhance_params){ 0, DSD4_DENOISE_LOW, 0, NULL, &np, 1, 0, 1 };
-        dsd4_enhance(&g1, &ep, &e1);
-        dsd4_enhance(&g2, &ep, &e2);
+        dse5400_enhance_info e1, e2;
+        ep = (dse5400_enhance_params){ 0, DSE5400_DENOISE_LOW, 0, NULL, &np, 1, 0, 1 };
+        dse5400_enhance(&g1, &ep, &e1);
+        dse5400_enhance(&g2, &ep, &e2);
         printf("     sensor noise assumed: gain 1 %.5f, gain 2 %.5f\n", e1.sensor_sigma, e2.sensor_sigma);
         if (!(fabs(e2.sensor_sigma / e1.sensor_sigma - 2) < 0.05)) { printf("FAIL enhance-gain-scales-noise\n"); fail++; }
         else printf("ok   enhance-gain-scales-noise\n");
-        dsd4_image_free(&g1);
-        dsd4_image_free(&g2);
+        dse5400_image_free(&g1);
+        dse5400_image_free(&g2);
     }
 
     /* nothing asked: untouched */
-    ep = (dsd4_enhance_params){ 0, DSD4_DENOISE_OFF, 0, NULL, NULL, 1, 0 };
+    ep = (dse5400_enhance_params){ 0, DSE5400_DENOISE_OFF, 0, NULL, NULL, 1, 0, 0.0 };
     a = copy(&in);
-    r = dsd4_enhance(&a, &ep, &ei);
+    r = dse5400_enhance(&a, &ep, &ei);
     if (r || memcmp(a.data, in.data, in.stride * H)) { printf("FAIL enhance-off-untouched\n"); fail++; }
     else printf("ok   enhance-off-untouched\n");
-    dsd4_image_free(&a);
+    dse5400_image_free(&a);
 
     /* 4000 dpi */
-    ep = (dsd4_enhance_params){ 1, DSD4_DENOISE_LOW, 4000, &mtf, &np, 1, 0 };
+    ep = (dse5400_enhance_params){ 1, DSE5400_DENOISE_LOW, 4000, &mtf, &np, 1, 0, 0.0 };
     a = copy(&in);
-    r = dsd4_enhance(&a, &ep, &ei);
+    r = dse5400_enhance(&a, &ep, &ei);
     printf("     4000 dpi: %dx%d at %d dpi -> %dx%d at %d dpi\n", W, H, in.dpi, a.width, a.height, a.dpi);
     if (r || a.width != 1280 || a.height != 1280 || a.dpi != 4000) { printf("FAIL enhance-4000dpi\n"); fail++; }
     else printf("ok   enhance-4000dpi\n");
-    dsd4_image_free(&a);
-    dsd4_image_free(&in);
+    dse5400_image_free(&a);
+    dse5400_image_free(&in);
     return fail != 0;
 }

@@ -1,7 +1,7 @@
 /* A Minolta preview followed by a Minolta scan of the same frame must reuse
  * the preview's auto-exposure (no second prescan) and produce the same AE
  * exposure as a scan without a preview. */
-#include "dsd4.h"
+#include "dse5400.h"
 #include "../src/transport.h"
 
 #include <stdio.h>
@@ -17,29 +17,29 @@ static void on_log(void *ud, int level, const char *msg)
 static int session(int with_preview, double exp_out[3], int *prescans)
 {
     char err[256];
-    dsd4 *s;
-    dsd4_transport *t = dsd4_sim_open(NULL, err, sizeof err);
-    if (!t || dsd4_open_transport(&s, t)) return 1;
-    dsd4_set_log(s, on_log, NULL, 1);
-    if (dsd4_initialize(s, 0, NULL, NULL)) return 1;
-    dsd4_scan_params p;
-    dsd4_default_params(&p);
-    p.film = DSD4_FILM_NEGATIVE_COLOR;
+    dse5400 *s;
+    dse5400_transport *t = dse5400_sim_open(NULL, err, sizeof err);
+    if (!t || dse5400_open_transport(&s, t)) return 1;
+    dse5400_set_log(s, on_log, NULL, 1);
+    if (dse5400_initialize(s, 0, NULL, NULL)) return 1;
+    dse5400_scan_params p;
+    dse5400_default_params(&p);
+    p.film = DSE5400_FILM_NEGATIVE_COLOR;
     p.frame = 2;
     p.focus = 37;
     p.dpi = 400;
-    dsd4_image im;
-    dsd4_minolta_info mi;
+    dse5400_image im;
+    dse5400_minolta_info mi;
     reused = 0;
     if (with_preview) {
-        if (dsd4_preview_minolta(s, &p, &im, &mi, NULL, NULL)) return 1;
-        dsd4_image_free(&im);
+        if (dse5400_preview_minolta(s, &p, &im, &mi, NULL, NULL)) return 1;
+        dse5400_image_free(&im);
     }
-    if (dsd4_scan_minolta(s, &p, &im, &mi, NULL, NULL)) return 1;
-    dsd4_image_free(&im);
+    if (dse5400_scan_minolta(s, &p, &im, &mi, NULL, NULL)) return 1;
+    dse5400_image_free(&im);
     memcpy(exp_out, mi.exposure, sizeof mi.exposure);
     *prescans = reused ? 0 : 1;
-    dsd4_close(s);
+    dse5400_close(s);
     return 0;
 }
 

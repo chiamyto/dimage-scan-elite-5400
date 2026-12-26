@@ -1,27 +1,29 @@
-# Differential test scenario, executed identically against the original
-# PowerPC MFSBaseLib2891 (emulated) and against libdsd4.
+# Differential test scenario, executed identically against DS116E PowerPC
+# MFSBaseLib (Unicorn) and against libdse5400.
 #
-# SP name ulx uly width length pixels lines mode bits flags er eg eb xres yres focus mlines mscan msample aps final nonstd readlines chunklines
+# SP name ulx uly width length pixels lines mode bits flags er eg eb xres yres focus mlines mscan msample aps final nonstd readlines chunklines [diff_on diff_bits exp_ir focus_keep subx_half]
 INIT
 CAL
-SP full3200   0   0 3120   48 3120   48 4 48 0x9048 142 142 142 3200 3200  37 0 0 0 0 1 0  48  8
-SP crop1600 100 200  800   50  800   50 4 48 0x9048 142 142 142 1600 1600  10 0 0 0 0 1 0  50 16
-SP final800   0   0  780   40  780   40 4 48 0x9048 142 142 142  800  800 -20 0 0 0 0 1 0  40 40
-SP prev800    0   0  780   40  780   40 4 48 0x9048  85  77  71  800  800   0 0 0 0 0 0 0  40 13
-SP prev400    8  16  388   30  388   30 4 48 0x9048 100 100 100  400  400   0 0 0 0 0 0 0  30 30
-SP ms4        0   0  780   12  780   12 4 48 0x9068 142 142 142  800  800  37 0 0 4 0 1 0  48  1
-SP bw1600     0   0 1560   20 1560   20 2 16 0x9048 100 100 100 1600 1600  37 0 0 0 0 1 0  20 20
-SP aps1600   40  40 1000   20 1000   20 4 48 0x9048 142 142 142 1600 1600  37 0 0 0 1 1 0  20 20
-SP rgb8_1600  0   0 1560   24 1560   24 4 24 0x9048 142 142 142 1600 1600  37 0 0 0 0 1 0  24  7
-SP ms2        0   0  780    9  780    9 4 48 0x9068 142 142 142  800  800  37 0 0 2 0 1 0  18  1
-SP prev200    0   0  196   20  196   20 4 48 0x9048 100 100 100  200  200   0 0 0 0 0 0 0  20  5
-SP prefocus 1560 2340 256    1  256    1 4 48 0x90cc 152 152 152 3200 3200 250 0 0 0 0 0 0   1  1
-DARK 1.5384615384615385 3.3333333333333335 5.0
-SP nega1600   0   0 1560   30 1560   30 4 48 0x9048 153 333 500 1600 1600  37 0 0 0 0 1 1  30 10
-FOCUS 37
-FOCUS -20
-FOCUS -20
-FOCUSSCAN 1560 2340 256 3 250 200 190 180
+SP full5400   0   0 5232   16 5232   16 4 48 0x9048 142 142 142 5400 5400  37 0 0 0 0 1 0  16  4
+SP crop2700 100 200  800   32  800   32 4 48 0x9048 142 142 142 2700 2700  10 0 0 0 0 0 0  32  8
+SP final1350  0   0 1308   24 1308   24 4 48 0x9048 142 142 142 1350 1350 -20 0 0 0 0 0 0  24 12
+SP prev675    0   0  652   20  652   20 4 48 0x9048  85  77  71  675  675   0 0 0 0 0 0 0  20 10
+SP prev337    8  16  324   20  324   20 4 48 0x9048 100 100 100  337  337   0 0 0 0 0 0 0  20 20
+SP ms4        0   0  652    8  652    8 4 48 0x9068 142 142 142  675  675  37 0 0 4 0 0 0  32  1
+SP bw2700     0   0 1308   16 1308   16 2 16 0x9048 100 100 100 2700 2700  37 0 0 0 0 0 0  16 16
+SP rgb8_2700  0   0 1308   16 1308   16 4 24 0x9048 142 142 142 2700 2700  37 0 0 0 0 0 0  16  4
+SP gd_on      0   0  652   12  652   12 4 48 0x9048 142 142 142  675  675  37 0 0 0 0 0 0  12  6 1 4 100 0 0
+SP focus_keep 0   0  652   12  652   12 4 48 0x9048 142 142 142  675  675 -32768 0 0 0 0 0 0 12 6 0 0 100 1 0
+SP ir_2700    0   0  512    8  512    8 4 48 0x9049 142 142 142 2700 2700  37 0 0 0 0 0 0   8  4 1 4 100 0 0
+SP ir_5400    0   0  512    6  512    6 4 48 0x9049 142 142 142 5400 5400  37 0 0 0 0 1 0   6  2 1 4 100 0 0
+SP ir_ms2     0   0  256    6  256    6 4 48 0x9069 142 142 142 2700 2700  37 0 0 2 0 0 0   6  2 1 4 100 0 0
+DARK 1.5384615384615385 3.3333333333333335 5.0 0
+SP nega2700   0   0 1308   12 1308   12 4 48 0x9048 153 333 500 2700 2700  37 0 0 0 0 0 1  12  4
+FOCUS 37 0
+FOCUS -20 0
+FOCUS -20 1
+FOCUSSCAN 1560 2340 256 3 170 0 -170
+BUTTON
 HOLDER 3
 HOLDER 9
 HOLDER 255

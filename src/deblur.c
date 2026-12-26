@@ -16,11 +16,10 @@
  * Deconvolution is done in linear light, where blur happens; gamma-encoded
  * and negative data are converted for it.
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 #include "imgops.h"
 
-#include <Accelerate/Accelerate.h>
-#include <dispatch/dispatch.h>
+#include "fft_portable.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,24 +116,22 @@ typedef struct {
     float *acc, *wsum;   /* blended result */
     const float *sig;    /* per tile: deconvolution sigma (0: none) */
     int W, H, gw, gh;
-    FFTSetup fft;
-    dispatch_semaphore_t lock;
+    dse5400_fft2d_t *fft;
+    io_lock_t lock;
     int failed;
 } job_t;
 
 /* out = in (*) psf, through its spectrum H (real: the psf is symmetric) */
-static void conv(FFTSetup fft, const float *in, float *out, const float *Hs, float *re, float *im)
+static void conv(const dse5400_fft2d_t *fft, const float *in, float *out, const float *Hs, float *re, float *im)
 {
     const int n = NFFT * NFFT;
     memcpy(re, in, (size_t)n * sizeof *re);
     memset(im, 0, (size_t)n * sizeof *im);
-    DSPSplitComplex z = { re, im };
-    vDSP_fft2d_zip(fft, &z, 1, 0, LOG2N, LOG2N, FFT_FORWARD);
-    vDSP_vmul(re, 1, Hs, 1, re, 1, (vDSP_Length)n);
-    vDSP_vmul(im, 1, Hs, 1, im, 1, (vDSP_Length)n);
-    vDSP_fft2d_zip(fft, &z, 1, 0, LOG2N, LOG2N, FFT_INVERSE);
+    dse5400_fft2d_zip(fft, re, im, LOG2N, LOG2N, 0);
+    for (int i = 0; i < n; i++) { re[i] *= Hs[i]; im[i] *= Hs[i]; }
+    dse5400_fft2d_zip(fft, re, im, LOG2N, LOG2N, 1);
     const float sc = 1.0f / (float)n;
-    vDSP_vsmul(re, 1, &sc, out, 1, (vDSP_Length)n);
+    for (int i = 0; i < n; i++) out[i] = re[i] * sc;
 }
 
 static void tile_job(void *ctx, size_t idx)
@@ -164,8 +161,7 @@ static void tile_job(void *ctx, size_t idx)
             re[((y + NFFT) % NFFT) * NFFT + (x + NFFT) % NFFT] = (float)v;
             sum += v;
         }
-    DSPSplitComplex z = { re, im };
-    vDSP_fft2d_zip(j->fft, &z, 1, 0, LOG2N, LOG2N, FFT_FORWARD);
+    dse5400_fft2d_zip(j->fft, re, im, LOG2N, LOG2N, 0);
     for (int y = 0; y < NFFT; y++)
         for (int x = 0; x < NFFT; x++) {
             double fx = (x < NFFT / 2 ? x : x - NFFT) / (double)NFFT, fy = (y < NFFT / 2 ? y : y - NFFT) / (double)NFFT;
@@ -212,22 +208,22 @@ static void tile_job(void *ctx, size_t idx)
 
 /* ------------------------------------------------------------- driver */
 
-int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
+int dse5400_deblur(dse5400_image *img, int level, int tone, dse5400_deblur_info *info)
 {
     if (info) memset(info, 0, sizeof *info);
-    if (level == DSD4_DEBLUR_OFF) return DSD4_OK;
-    if (level != DSD4_DEBLUR_LOW && level != DSD4_DEBLUR_HIGH) return DSD4_ERR_PARAM;
-    if (tone < DSD4_TONE_LINEAR || tone > DSD4_TONE_NEGATIVE) return DSD4_ERR_PARAM;
-    if (img->bits != 8 && img->bits != 16 && img->bits != 32) return DSD4_ERR_PARAM;
-    if (img->channels != 1 && img->channels != 3) return DSD4_ERR_PARAM;
+    if (level == DSE5400_DEBLUR_OFF) return DSE5400_OK;
+    if (level != DSE5400_DEBLUR_LOW && level != DSE5400_DEBLUR_HIGH) return DSE5400_ERR_PARAM;
+    if (tone < DSE5400_TONE_LINEAR || tone > DSE5400_TONE_NEGATIVE) return DSE5400_ERR_PARAM;
+    if (img->bits != 8 && img->bits != 16 && img->bits != 32) return DSE5400_ERR_PARAM;
+    if (img->channels != 1 && img->channels != 3) return DSE5400_ERR_PARAM;
     const int W = img->width, H = img->height, ch = img->channels;
-    if (W < TILE / 2 || H < TILE / 2) return DSD4_OK; /* too small to measure */
+    if (W < TILE / 2 || H < TILE / 2) return DSE5400_OK; /* too small to measure */
     const size_t N = (size_t)W * H;
     const int gw = (W + TILE - 1) / TILE, gh = (H + TILE - 1) / TILE;
     float *P = malloc(N * sizeof *P), *base = malloc(N * sizeof *base);
     float *acc = calloc(N, sizeof *acc), *wsum = calloc(N, sizeof *wsum);
     float *map = malloc((size_t)gw * gh * sizeof *map), *sm = malloc((size_t)gw * gh * sizeof *sm);
-    int r = DSD4_ERR_NOMEM;
+    int r = DSE5400_ERR_NOMEM;
     if (!P || !base || !acc || !wsum || !map || !sm) goto out;
 
     /* brightness in positive linear light.  Negatives: the film's density
@@ -238,10 +234,10 @@ int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
             float Y = 0;
             for (int c = 0; c < ch; c++) {
                 float v = io_sample(img, x, y, c);
-                if (tone == DSD4_TONE_GAMMA22) v = powf(v > 0 ? v : 0, 2.2f);
+                if (tone == DSE5400_TONE_GAMMA22) v = powf(v > 0 ? v : 0, 2.2f);
                 Y += (ch == 3 ? wl[c] : 1) * v;
             }
-            if (tone == DSD4_TONE_NEGATIVE) Y = powf(Y > 1e-4f ? Y : 1e-4f, -1 / 0.6f);
+            if (tone == DSE5400_TONE_NEGATIVE) Y = powf(Y > 1e-4f ? Y : 1e-4f, -1 / 0.6f);
             P[(size_t)y * W + x] = Y > 0 ? Y : 0;
         }
     /* scale: median 0.18 (the estimate's log offset assumes it) */
@@ -276,7 +272,7 @@ int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
     }
     free(v);
     if (info) { info->sigma = med; info->measured = nv; info->tiles = gw * gh; }
-    r = DSD4_OK;
+    r = DSE5400_OK;
     if (nv < 3 || med < MIN_SIGMA) goto out; /* sharp enough, or nothing to measure */
     for (int i = 0; i < gw * gh; i++) {
         float s = isnan(map[i]) ? med : map[i];
@@ -292,7 +288,7 @@ int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
                     int yy = ty + dy, xx = tx + dx;
                     if (yy >= 0 && yy < gh && xx >= 0 && xx < gw) { a += map[yy * gw + xx]; k++; }
                 }
-            float s = a / k * (level == DSD4_DEBLUR_LOW ? 0.85f : 1.0f);
+            float s = a / k * (level == DSE5400_DEBLUR_LOW ? 0.85f : 1.0f);
             s = s > MAX_SIGMA ? MAX_SIGMA : s;
             mn = s < mn ? s : mn;
             mxs = s > mxs ? s : mxs;
@@ -304,16 +300,20 @@ int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
     /* the picture to sharpen: no dust, no grain.  Nothing in it is finer
      * than the blur, so what the median and the gaussian take out is film
      * (grain, dust, hairs); it is added back unchanged */
-    r = DSD4_ERR_NOMEM;
+    r = DSE5400_ERR_NOMEM;
     io_median5(P, acc, W, H);
     if (io_gauss_blur(acc, base, W, H, GRAIN)) goto out;
     memset(acc, 0, N * sizeof *acc);
-    job_t j = { base, acc, wsum, sm, W, H, gw, gh, vDSP_create_fftsetup(LOG2N, FFT_RADIX2),
-                dispatch_semaphore_create(1), 0 };
-    if (!j.fft) goto out;
-    dispatch_apply_f((size_t)gw * gh, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), &j, tile_job);
-    vDSP_destroy_fftsetup(j.fft);
-    dispatch_release(j.lock);
+    job_t j = { base, acc, wsum, sm, W, H, gw, gh, dse5400_fft2d_create(LOG2N),
+                io_lock_create(), 0 };
+    if (!j.fft || !j.lock) {
+        dse5400_fft2d_destroy(j.fft);
+        io_lock_destroy(j.lock);
+        goto out;
+    }
+    dse5400_parallel_for((size_t)gw * gh, &j, tile_job);
+    dse5400_fft2d_destroy(j.fft);
+    io_lock_destroy(j.lock);
     if (j.failed) goto out;
 
     /* deringing: the sharpened picture stays within the range the blurred
@@ -352,7 +352,7 @@ int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
     free(gm);
 
     /* picture + part of the sharpening; grain and dust ride along unchanged */
-    const float strength = level == DSD4_DEBLUR_LOW ? 0.6f : 0.9f;
+    const float strength = level == DSE5400_DEBLUR_LOW ? 0.6f : 0.9f;
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             const size_t i = (size_t)y * W + x;
@@ -364,14 +364,14 @@ int dsd4_deblur(dsd4_image *img, int level, int tone, dsd4_deblur_info *info)
             float k = np / P[i];
             k = k < 0.2f ? 0.2f : k > 5 ? 5 : k;
             /* back to the image's encoding */
-            float f = tone == DSD4_TONE_GAMMA22 ? powf(k, 1 / 2.2f) : tone == DSD4_TONE_NEGATIVE ? powf(k, -0.6f) : k;
+            float f = tone == DSE5400_TONE_GAMMA22 ? powf(k, 1 / 2.2f) : tone == DSE5400_TONE_NEGATIVE ? powf(k, -0.6f) : k;
             for (int c = 0; c < ch; c++) io_put(img, x, y, c, io_sample(img, x, y, c) * f);
         }
     free(lo);
     free(hi);
     free(gs);
     if (info) info->applied = 1;
-    r = DSD4_OK;
+    r = DSE5400_OK;
 out:
     free(P);
     free(base);

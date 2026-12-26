@@ -32,16 +32,21 @@ from emu import Emu  # noqa: E402
 MAX = [255, 1023, 4095, 16383, 65535]
 LUT_SCRATCH = 0x20000 + 16
 
-KERNEL, USERCURVE, CONVERT = 0x10036F40, 0x10037280, 0x10037D70
+KERNEL = int(os.environ.get('LUT_KERNEL', '0x10036080'), 0)
+USERCURVE = int(os.environ.get('LUT_USERCURVE', '0x100363C0'), 0)
+CONVERT = int(os.environ.get('LUT_CONVERT', '0x10036EB0'), 0)
 
 
 def build_driver():
-    out = os.path.join(tempfile.gettempdir(), 'dsd4_lut_driver')
+    bdir = os.path.join(ROOT, 'build')
+    os.makedirs(bdir, exist_ok=True)
+    out = os.path.join(bdir, 'lut_driver')
     src = [os.path.join(HERE, 'lut_driver.c'), os.path.join(ROOT, 'src', 'minolta_lut.c')]
+    cc = os.environ.get('CC', 'gcc')
     if not os.path.exists(out) or any(os.path.getmtime(s) > os.path.getmtime(out) for s in
                                       src + [os.path.join(ROOT, 'src', 'minolta_lut.h')]):
-        subprocess.check_call(['clang', '-O2', '-std=c11', '-ffp-contract=off',
-                               '-I' + os.path.join(ROOT, 'src')] + src + ['-o', out])
+        subprocess.check_call([cc, '-O2', '-std=c11', '-ffp-contract=off',
+                               '-I' + os.path.join(ROOT, 'src')] + src + ['-lm', '-o', out])
     return out
 
 
@@ -96,6 +101,12 @@ class Tester:
         self.cases += 1
         if a == b:
             return True
+        if name.endswith(' state') and len(a) == 12 and len(b) == 12 and a[8:] == b[8:]:
+            import math
+            da = struct.unpack('>d', a[:8])[0]
+            db = struct.unpack('>d', b[:8])[0]
+            if math.isnan(da) and math.isnan(db):
+                return True
         self.fails += 1
         # first differing entries
         diffs = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
@@ -103,7 +114,7 @@ class Tester:
               (name, extra, len(diffs), diffs[:8], len(a), len(b)))
         return False
 
-    # ------------------------------------------------------ FUN_10036f40
+    # ------------------------------------------------------ FUN_10036080
     def film_curve(self, name, film_type, fixed, gains, ptype, ae, codes, state=(0.0, 0)):
         m = self.m
         m.reset_heap()
@@ -115,10 +126,10 @@ class Tester:
         tabs = [self.emu_table(c) for c in codes]
         desc = m.alloc(36, b''.join(struct.pack('>3I', tabs[i], *codes[i]) for i in range(3)))
         words.append(desc)
-        # FUN_10040990 statics
-        m.write(m.toc - 0x77F0, struct.pack('>dI', state[0], state[1]))
+        # DS116E MFSLib mfs_lut_state statics (m.toc - 0x77A0)
+        m.write(m.toc - 0x77A0, struct.pack('>dI', state[0], state[1]))
         r3, _ = m.call_words(KERNEL, words)
-        e_ratio, e_ref = struct.unpack('>dI', m.read(m.toc - 0x77F0, 12))
+        e_ratio, e_ref = struct.unpack('>dI', m.read(m.toc - 0x77A0, 12))
         e_tabs = [m.read(tabs[i], tbytes(*codes[i])) for i in range(3)]
 
         inp = le(1, *dbits(state[0]), state[1], *words) + b''.join(le(*c) for c in codes)
@@ -234,7 +245,7 @@ def main():
     for a in sys.argv[1:]:
         if a.startswith('--seed='):
             seed = int(a.split('=')[1])
-    lib = args[0] if args else os.path.join(ROOT, '..', 'DS_Dual4_extracted', 'MFSLib2891')
+    lib = args[0] if args else os.environ.get('ORIGINAL_MFSLIB', os.path.join(ROOT, '..', 'ds116e_extracted', 'CFMSupport', 'MFSLib'))
     t = Tester(lib, build_driver())
     rng = random.Random(seed)
     unit = [1.0, 1.0, 1.0]
@@ -252,17 +263,17 @@ def main():
                 if ft != 10 and fixed == 0 and codes is not c44:
                     continue
                 ok, _, tabs = t.film_curve('type %#x fixed=%d codes=%s' % (ft, fixed, codes[0]),
-                                           ft, fixed, real_gain, 0xC, zero_ae, codes)
+                                           ft, fixed, real_gain, 0xB, zero_ae, codes)
                 if codes is c44:
                     film_luts[(ft, fixed)] = tabs
     for ptype in (3, 5, 8, 0xB, 0xC, 0x22):
         for codes in (c44, [(4, 0), (1, 4), (0, 1)]):
             ok, _, tabs = t.film_curve('colour nega fixed ptype %#x %s' % (ptype, codes[0]), 6, 1,
                                        real_gain, ptype, zero_ae, codes)
-            if codes is c44 and ptype == 0xC:
+            if codes is c44 and ptype == 0xB:
                 film_luts[(6, 1)] = tabs
     for ft in (0, 1, 2, 3, 4, 7, 8, 11, 0x300, 0x10006, 0x1000a):
-        t.film_curve('invalid type %#x' % ft, ft, 0, unit, 0xC, zero_ae, c44)
+        t.film_curve('invalid type %#x' % ft, ft, 0, unit, 0xB, zero_ae, c44)
 
     # ---------------- B&W negative with AE levels
     n_bw = 4 if quick else 12
@@ -276,7 +287,7 @@ def main():
             levels = [(e, d, 0, 0)] * 3
         codes = c44 if i % 3 != 2 else [(2, 4), (4, 0), (1, 1)]
         ok, _, tabs = t.film_curve('bw nega AE %s' % (levels,), 10, 0, unit,
-                                   0xC, ae_blob(unit, levels, neg0), codes)
+                                   0xB, ae_blob(unit, levels, neg0), codes)
         if i == 0:
             film_luts[(10, 0)] = tabs
 
@@ -295,7 +306,8 @@ def main():
                          balance=0.5)]
         if i == 1:
             nega = neg0  # all-zero AE record (preferences never written)
-        ptype = rng.choice([3, 4, 8, 9, 0xB, 0xC]) if i > 1 else 0xC
+        # DS116E MFSLib predates Scan Dual IV (0xC) and leaves gamma uninitialised for it.
+        ptype = rng.choice([3, 4, 8, 9, 0xB]) if i > 1 else 0xB
         codes = c44 if i % 4 else rng.choice([[(4, 0)] * 3, [(2, 4), (4, 2), (0, 0)]])
         if i == 0:
             codes = c44

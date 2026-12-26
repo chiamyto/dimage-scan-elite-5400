@@ -1,11 +1,12 @@
 <html><body style="font-family:-apple-system;font-size:13px">
-<h3>DiMAGE Scan Dual IV driver for modern macOS</h3>
+<h3>Minolta DiMAGE Scan Elite 5400 driver for macOS 14+</h3>
 <p>Installs:</p>
 <ul>
-<li>the <b>dsd4</b> command (run it in Terminal for an interactive menu)</li>
-<li>a background service that lists the scanner in <b>Image Capture</b> and
-<b>Preview &rarr; File &rarr; Import from Scanner</b> while it is plugged in</li>
-<li>Konica Minolta's colour profiles for the scanner</li>
+<li>the <b>dse5400</b> CLI driver (supports 5400 dpi, autofocus, Grain Dissolver,
+IR dust/scratch cleaning, Minolta negative processing, Raw Linear DNG, and staged hardware probe)</li>
+<li>a background AirScan/eSCL service that lists the scanner in <b>Image Capture</b> and
+<b>Preview &rarr; File &rarr; Import from Scanner</b> while plugged in via USB 2.0</li>
+<li>unmodified Minolta ICC profiles (<code>MLTF5400.icc</code>, <code>MLTF5400p.icc</code>, <code>MLTF5400n.icc</code>)</li>
 </ul>
-<p>Nothing is installed in the kernel and the scanner's firmware is never changed.</p>
+<p>Nothing is installed in the kernel and firmware updates remain strictly opt-in and off by default.</p>
 </body></html>

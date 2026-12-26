@@ -111,8 +111,8 @@ typedef struct {
     int32_t  focus_mode;        /* 0x38 */
     int32_t  index_not_last;    /* 0x3c */
     int32_t  final_scan;        /* 0x40 */
-    int32_t  index_last;        /* 0x44 */
-    int32_t  nonstd_dark;       /* 0x48 */
+    int32_t  nonstd_dark;       /* 0x44 (MFSBaseLib.s 0x135c4c) */
+    int32_t  index_last;        /* 0x48 (MFSBaseLib.s 0x134684) */
     uint8_t  diffuser_bits;     /* 0x4c: 1 << (diffuser_type + 1) for 1..6; 0x04 in DoSetupV4 */
     uint8_t  exp_ir;            /* 0x4d: IR exposure in percent (default 100 = 0x64) */
     uint8_t  diffuser_on;       /* 0x4e: Grain Dissolver / diffuser enabled */

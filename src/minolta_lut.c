@@ -296,7 +296,7 @@ static double nega_fixed_gain(int32_t ptype, uint32_t ch)
         if (ch == 0) return 1.46;
         if (ch == 1) return 1.15;
         return 1.0;
-    case 8: case 9: case 0xb: case 0xc:
+    case 8: case 9: case 0xb:
         if (ch == 0) return 1.4;
         if (ch == 1) return 1.1;
         return 1.0;
@@ -312,7 +312,7 @@ static double nega_transmission(double x, uint32_t ch, int32_t ptype, int *ok)
     double g;
     switch (ptype) {
     case 3: case 4: g = 0.7; break;
-    case 8: case 9: case 0xb: case 0xc: g = 0.69; break;
+    case 8: case 9: case 0xb: g = 0.69; break;
     default: *ok = 0; g = 0.0; break; /* uninitialised in the original */
     }
     (void)ch; /* the three channel entries are identical */

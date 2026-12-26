@@ -2,8 +2,8 @@
  * Linear DNG writer: the scanner's raw linear RGB (or gray) for raw
  * converters.  One IFD, uncompressed strips, LinearRaw photometric.
  *
- * Colour: Konica Minolta characterised the Dual IV's linear output in
- * MLTF3200p.icc ("Posi Linear"), a matrix/TRC profile: XYZ(D50) =
+ * Colour: Konica Minolta characterised the Elite 5400's linear output in
+ * MLTF5400p.icc ("Posi Linear"), a matrix/TRC profile: XYZ(D50) =
  * M * TRC(rgb), where the per-channel curves are a near-linear correction of
  * the sensor (up to ~13 % in the shadows).  The writer reads both from the
  * profile, applies the curves to the samples and stores M (inverted, as DNG
@@ -17,16 +17,16 @@
  * apply: it is written as linear sRGB (D65), neutral white balance, for apps
  * without a negative conversion of their own (Photos, Preview).
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-static const double K_CAM_TO_XYZ[9] = { /* rXYZ gXYZ bXYZ as columns, /65536 */
-    32890 / 65536.0, 21684 / 65536.0, 8615 / 65536.0,
-    14109 / 65536.0, 47333 / 65536.0, 4092 / 65536.0,
-    89 / 65536.0,    -9736 / 65536.0, 63706 / 65536.0,
+static const double K_CAM_TO_XYZ[9] = { /* MLTF5400p.icc rXYZ gXYZ bXYZ as columns, /65536 */
+    34461 / 65536.0, 18879 / 65536.0, 9848 / 65536.0,
+    15140 / 65536.0, 45834 / 65536.0, 4560 / 65536.0,
+    1667 / 65536.0,  -9879 / 65536.0, 62272 / 65536.0,
 };
 
 static const double K_SRGB_TO_XYZ[9] = { /* linear sRGB -> XYZ D65 */
@@ -194,11 +194,11 @@ static uint16_t to_half(float f)
     return (uint16_t)(sign | h);
 }
 
-int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, const void *icc, size_t icc_len)
+int dse5400_write_dng(const dse5400_image *img, const char *path, int float_bits, const void *icc, size_t icc_len)
 {
-    if (img->bits != 16 && img->bits != 32) return DSD4_ERR_PARAM;
-    if (img->channels != 1 && img->channels != 3) return DSD4_ERR_PARAM;
-    if (float_bits != 0 && float_bits != 16 && float_bits != 32) return DSD4_ERR_PARAM;
+    if (img->bits != 16 && img->bits != 32) return DSE5400_ERR_PARAM;
+    if (img->channels != 1 && img->channels != 3) return DSE5400_ERR_PARAM;
+    if (float_bits != 0 && float_bits != 16 && float_bits != 32) return DSE5400_ERR_PARAM;
     const int ch = img->channels, fl = img->bits == 32 && float_bits, pos = img->inverted, mino = img->minolta;
     const int bps = fl ? float_bits : 16;
     /* Apple's decoder ignores SampleFormat on one-channel DNGs and reads float
@@ -250,7 +250,7 @@ int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, cons
     add_short(&d, 259, 1, &one);
     add_short(&d, 262, 1, &lin);
     add_ascii(&d, 271, "KONICA MINOLTA");
-    add_ascii(&d, 272, "DiMAGE Scan Dual IV");
+    add_ascii(&d, 272, "DiMAGE Scan Elite 5400");
     add(&d, 273, T_LONG, strips); /* StripOffsets, written below */
     add_short(&d, 274, 1, &one);
     add_short(&d, 277, 1, &spp);
@@ -261,21 +261,21 @@ int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, cons
     add_rational(&d, 283, T_RATIONAL, 1, &dpi);
     add_short(&d, 284, 1, &one);
     add_short(&d, 296, 1, &two);
-    add_ascii(&d, 305, "dsd4 (DiMAGE Scan Dual IV driver)");
+    add_ascii(&d, 305, "dse5400 (DiMAGE Scan Elite 5400 driver)");
     uint16_t sf[3] = { fl ? 3 : 1, fl ? 3 : 1, fl ? 3 : 1 };
     add_short(&d, 339, och, sf);
     entry_t *e = add(&d, 50706, T_BYTE, 4);
     e->data[0] = 1; e->data[1] = 4;
     e = add(&d, 50707, T_BYTE, 4);
     e->data[0] = 1; e->data[1] = fl ? 4 : 1;
-    add_ascii(&d, 50708, "Konica Minolta DiMAGE Scan Dual IV");
+    add_ascii(&d, 50708, "Konica Minolta DiMAGE Scan Elite 5400");
     add_long(&d, 50717, fl ? 1 : 65535); /* WhiteLevel */
     if (och == 3) {
         /* camera -> XYZ = K * diag(pend); ColorMatrix1 = its inverse */
         double m[9], inv[9], neutral[3];
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 3; c++) m[r * 3 + c] = pr.m[r * 3 + c] * pend[c];
-        if (inv3(m, inv)) { free_profile(&pr); return DSD4_ERR_PARAM; }
+        if (inv3(m, inv)) { free_profile(&pr); return DSE5400_ERR_PARAM; }
         add_rational(&d, 50721, T_SRATIONAL, 9, inv);
         double nmax = 0;
         for (int c = 0; c < 3; c++) { neutral[c] = 1.0 / pend[c]; if (neutral[c] > nmax) nmax = neutral[c]; }
@@ -295,7 +295,7 @@ int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, cons
          * DefaultBlackRender "none" turn both off in Preview/Photos and
          * Lightroom alike */
         static const float ident[4] = { 0, 0, 1, 1 };
-        add_ascii(&d, 50936, mino ? "dsd4 Minolta film curve" : "dsd4 inverted"); /* ProfileName */
+        add_ascii(&d, 50936, mino ? "dse5400 Minolta film curve" : "dse5400 inverted"); /* ProfileName */
         add_float(&d, 50940, 4, ident);  /* ProfileToneCurve */
         add_long(&d, 51110, 1);          /* DefaultBlackRender: none */
     }
@@ -325,7 +325,7 @@ int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, cons
     const int curves = pr.n[0] || pr.n[1] || pr.n[2];
     if (curves && img->bits == 16) {
         lut = malloc((size_t)3 * 65536 * sizeof *lut);
-        if (!lut) { free_profile(&pr); return DSD4_ERR_NOMEM; }
+        if (!lut) { free_profile(&pr); return DSE5400_ERR_NOMEM; }
         for (int c = 0; c < 3; c++)
             for (int v = 0; v < 65536; v++) {
                 int tc = ch == 3 ? c : 1; /* gray scans use the green channel */
@@ -334,7 +334,7 @@ int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, cons
             }
     }
     FILE *f = fopen(path, "wb");
-    if (!f) { free(lut); free_profile(&pr); return DSD4_ERR_IO; }
+    if (!f) { free(lut); free_profile(&pr); return DSE5400_ERR_IO; }
     uint8_t b[12];
     fwrite("II", 1, 2, f);
     put16(b, 42);
@@ -413,7 +413,7 @@ int dsd4_write_dng(const dsd4_image *img, const char *path, int float_bits, cons
     fclose(f);
     free(lut);
     free_profile(&pr);
-    return ok ? DSD4_OK : DSD4_ERR_IO;
+    return ok ? DSE5400_OK : DSE5400_ERR_IO;
 }
 
 /* ------------------------------------------------- deblur a DNG in place */
@@ -452,17 +452,17 @@ typedef struct {
     int profiled;             /* ProfileName says: this driver's finished positive */
 } dng_file;
 
-static int load_dng(const char *path, dng_file *df, dsd4_image *im)
+static int load_dng(const char *path, dng_file *df, dse5400_image *im)
 {
     memset(df, 0, sizeof *df);
     memset(im, 0, sizeof *im);
     FILE *f = fopen(path, "rb");
-    if (!f) return DSD4_ERR_IO;
+    if (!f) return DSE5400_ERR_IO;
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
     uint8_t *d = len > 16 ? malloc((size_t)len) : NULL;
-    if (!d || fread(d, 1, (size_t)len, f) != (size_t)len) { fclose(f); free(d); return d ? DSD4_ERR_IO : DSD4_ERR_PARAM; }
+    if (!d || fread(d, 1, (size_t)len, f) != (size_t)len) { fclose(f); free(d); return d ? DSE5400_ERR_IO : DSE5400_ERR_PARAM; }
     fclose(f);
     uint32_t w = 0, h = 0, spp = 0, bps = 0, fmt = 1, comp = 1, phot = 0, nstrip = 0, so = 0, dng = 0, xres = 0;
     int profiled = 0;
@@ -482,7 +482,8 @@ static int load_dng(const char *path, dng_file *df, dsd4_image *im)
         case 259: comp = ifd_val(e); break;
         case 262: phot = ifd_val(e); break;
         case 273: nstrip = cnt; so = cnt == 1 ? (uint32_t)(e - d) + 8 : get32le(e + 8);
-                  if (get16le(e + 2) != T_LONG) nstrip = 0; break;
+                  if (get16le(e + 2) != T_LONG) nstrip = 0;
+                  break;
         case 277: spp = ifd_val(e); break;
         case 282: { uint32_t o = get32le(e + 8); if (o + 8 <= (uint32_t)len && get32le(d + o + 4)) xres = get32le(d + o) / get32le(d + o + 4); break; }
         case 339: fmt = cnt <= 2 ? get16le(e + 8) : get16le(d + get32le(e + 8)); break;
@@ -490,9 +491,8 @@ static int load_dng(const char *path, dng_file *df, dsd4_image *im)
         case 50936: { /* ProfileName: this driver's finished positives */
             uint32_t off = cnt <= 4 ? (uint32_t)(e - d) + 8 : get32le(e + 8);
             if (off + cnt <= (uint32_t)len)
-                /* also files written before the rename to dsd4 */
-                profiled = memmem(d + off, cnt, "dsd4 Minolta", 12) || memmem(d + off, cnt, "dsd4 inverted", 13) ||
-                           memmem(d + off, cnt, "dsdual4 Minolta", 15) || memmem(d + off, cnt, "dsdual4 inverted", 16);
+                profiled = memmem(d + off, cnt, "dse5400 Minolta", 15) ||
+                           memmem(d + off, cnt, "dse5400 inverted", 16);
             break;
         }
         }
@@ -510,7 +510,7 @@ static int load_dng(const char *path, dng_file *df, dsd4_image *im)
     im->stride = (size_t)w * spp * (im->bits / 8);
     for (int c = 0; c < 3; c++) im->digital_gain[c] = 1.0;
     im->data = malloc(im->stride * h);
-    if (!im->data) { free(d); return DSD4_ERR_NOMEM; }
+    if (!im->data) { free(d); return DSE5400_ERR_NOMEM; }
     const size_t ns = (size_t)w * h * spp;
     const uint8_t *p = d + data;
     for (size_t i = 0; i < ns; i++) {
@@ -519,13 +519,13 @@ static int load_dng(const char *path, dng_file *df, dsd4_image *im)
         else { uint32_t u = get32le(p + 4 * i); memcpy((float *)im->data + i, &u, 4); }
     }
     *df = (dng_file){ d, len, d + data, bps, profiled };
-    return DSD4_OK;
+    return DSE5400_OK;
 bad:
     free(d);
-    return DSD4_ERR_PARAM;
+    return DSE5400_ERR_PARAM;
 }
 
-int dsd4_read_dng(const char *path, dsd4_image *img)
+int dse5400_read_dng(const char *path, dse5400_image *img)
 {
     dng_file df;
     int r = load_dng(path, &df, img);
@@ -533,19 +533,19 @@ int dsd4_read_dng(const char *path, dsd4_image *img)
     return r;
 }
 
-int dsd4_deblur_dng(const char *in, const char *out, int level, int tone, dsd4_deblur_info *info)
+int dse5400_deblur_dng(const char *in, const char *out, int level, int tone, dse5400_deblur_info *info)
 {
     if (info) memset(info, 0, sizeof *info);
     dng_file df;
-    dsd4_image im;
+    dse5400_image im;
     int r = load_dng(in, &df, &im);
     if (r) return r;
-    r = DSD4_ERR_PARAM;
+    r = DSE5400_ERR_PARAM;
     if (tone < 0) {
         if (!df.profiled) goto out; /* raw scan: the caller has to say positive or negative */
-        tone = DSD4_TONE_LINEAR;
+        tone = DSE5400_TONE_LINEAR;
     }
-    if ((r = dsd4_deblur(&im, level, tone, info))) goto out;
+    if ((r = dse5400_deblur(&im, level, tone, info))) goto out;
     const size_t ns = (size_t)im.width * im.height * im.channels;
     uint8_t *p = df.samples;
     for (size_t i = 0; i < ns; i++) {
@@ -556,13 +556,13 @@ int dsd4_deblur_dng(const char *in, const char *out, int level, int tone, dsd4_d
     /* write beside the target, then replace it: never a half-written file */
     char tmp[4096];
     snprintf(tmp, sizeof tmp, "%s.deblur-tmp", out);
-    r = DSD4_ERR_IO;
+    r = DSE5400_ERR_IO;
     FILE *f = fopen(tmp, "wb");
     if (!f) goto out;
     int ok = fwrite(df.d, 1, (size_t)df.len, f) == (size_t)df.len;
     ok = !fclose(f) && ok;
     if (!ok || rename(tmp, out)) { remove(tmp); goto out; }
-    r = DSD4_OK;
+    r = DSE5400_OK;
 out:
     free(im.data);
     free(df.d);

@@ -3,7 +3,7 @@
  * outlier-rejecting multi-sample averaging and HDR (two exposures, aligned
  * and merged in linear light).
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -25,7 +25,7 @@ static double median_sorted(const double *v, unsigned n)
  * so a single disturbed read does not shift the pixel.  The floor of 256
  * (0.4 % of full scale) keeps quantisation-level spreads from rejecting
  * good samples. */
-double dsd4_robust_mean16(const uint16_t *v, unsigned n, size_t stride)
+double dse5400_robust_mean16(const uint16_t *v, unsigned n, size_t stride)
 {
     double sum = 0;
     if (n > 16) n = 16;
@@ -61,7 +61,7 @@ static int cmp_f(const void *a, const void *b)
 /* normalised cross-correlation of the short pass (scaled by 'gain' and
  * clipped like the long pass) against the long pass shifted by d lines,
  * over the central half of the width */
-static double ncc(const dsd4_image *a, const dsd4_image *b, int c, double gain, int d)
+static double ncc(const dse5400_image *a, const dse5400_image *b, int c, double gain, int d)
 {
     const int ch = a->channels, w = a->width, h = a->height;
     const float *A = (const float *)a->data, *B = (const float *)b->data;
@@ -84,7 +84,7 @@ static double ncc(const dsd4_image *a, const dsd4_image *b, int c, double gain, 
 }
 
 /* vertical offset of b relative to a (b(y + shift) matches a(y)), sub-pixel */
-static double find_shift(const dsd4_image *a, const dsd4_image *b, double gain)
+static double find_shift(const dse5400_image *a, const dse5400_image *b, double gain)
 {
     enum { R = 4 };
     const int c = a->channels == 3 ? 1 : 0;
@@ -104,7 +104,7 @@ static double find_shift(const dsd4_image *a, const dsd4_image *b, double gain)
 }
 
 /* long/short ratio per channel from pixels both passes captured well */
-static double measure_ratio(const dsd4_image *a, const dsd4_image *b, int c, double shift, double nominal)
+static double measure_ratio(const dse5400_image *a, const dse5400_image *b, int c, double shift, double nominal)
 {
     const int ch = a->channels, w = a->width, h = a->height;
     const float *A = (const float *)a->data, *B = (const float *)b->data;
@@ -131,43 +131,43 @@ static double measure_ratio(const dsd4_image *a, const dsd4_image *b, int c, dou
     return ratio;
 }
 
-int dsd4_scan_hdr(dsd4 *s, const dsd4_scan_params *sp, double ev, dsd4_image *img, dsd4_hdr_info *info,
-                  dsd4_progress_fn cb, void *ud)
+int dse5400_scan_hdr(dse5400 *s, const dse5400_scan_params *sp, double ev, dse5400_image *img, dse5400_hdr_info *info,
+                  dse5400_progress_fn cb, void *ud)
 {
     memset(img, 0, sizeof *img);
     if (info) memset(info, 0, sizeof *info);
-    if (!(ev > 0 && ev <= 6) || sp->preview) return DSD4_ERR_PARAM;
-    dsd4_scan_params p = *sp;
+    if (!(ev > 0 && ev <= 6) || sp->preview) return DSE5400_ERR_PARAM;
+    dse5400_scan_params p = *sp;
     p.float_out = 1;
     p.raw = 1; /* both passes ungained, so the merge sees the true exposure ratio */
     int r;
     /* frame and focus once, shared by both passes */
     if (p.frame > 0) {
         if (cb) cb(ud, "moving to frame", -1);
-        if ((r = dsd4_select_frame(s, p.frame))) return r;
+        if ((r = dse5400_select_frame(s, p.frame))) return r;
         p.frame = 0;
     }
-    if (p.focus == DSD4_FOCUS_AUTO) {
+    if (p.focus == DSE5400_FOCUS_AUTO) {
         int best = 0;
-        if ((r = dsd4_autofocus(s, &p, &best, cb, ud))) return r;
+        if ((r = dse5400_autofocus(s, &p, &best, cb, ud))) return r;
         p.focus = best;
     }
     if (cb) cb(ud, "HDR pass 1 of 2", -1);
-    dsd4_image a, b;
-    if ((r = dsd4_scan(s, &p, &a, cb, ud))) return r;
+    dse5400_image a, b;
+    if ((r = dse5400_scan(s, &p, &a, cb, ud))) return r;
 
-    dsd4_scan_params q = p;
+    dse5400_scan_params q = p;
     double std[3];
-    dsd4_film_default_exposure(p.film, std);
+    dse5400_film_default_exposure(p.film, std);
     const double k = pow(2.0, ev);
     for (int c = 0; c < 3; c++) q.exposure[c] = (p.exposure[c] > 0 ? p.exposure[c] : std[c]) * k;
     q.unlimited_exposure = 1;
     if (cb) cb(ud, "HDR pass 2 of 2", -1);
-    if ((r = dsd4_scan(s, &q, &b, cb, ud))) { dsd4_image_free(&a); return r; }
+    if ((r = dse5400_scan(s, &q, &b, cb, ud))) { dse5400_image_free(&a); return r; }
     if (a.width != b.width || a.height != b.height || a.channels != b.channels) {
-        dsd4_image_free(&a);
-        dsd4_image_free(&b);
-        return DSD4_ERR_SCANNER;
+        dse5400_image_free(&a);
+        dse5400_image_free(&b);
+        return DSE5400_ERR_SCANNER;
     }
 
     if (cb) cb(ud, "aligning and merging", -1);
@@ -183,9 +183,9 @@ int dsd4_scan_hdr(dsd4 *s, const dsd4_scan_params *sp, double ev, dsd4_image *im
     for (int c = 0; c < ch; c++) ratio[c] = measure_ratio(&a, &b, c, shift, nominal[c]);
     if (ch == 1) ratio[1] = ratio[2] = ratio[0];
     const double got = log2((ratio[0] + ratio[1] + ratio[2]) / 3);
-    dsd4_logf(s, 1, "HDR: second pass +%.2f EV (ratio %.2f/%.2f/%.2f), offset %.2f lines", got, ratio[0],
+    dse5400_logf(s, 1, "HDR: second pass +%.2f EV (ratio %.2f/%.2f/%.2f), offset %.2f lines", got, ratio[0],
               ratio[1], ratio[2], shift);
-    if (got < 0.5) dsd4_logf(s, 1, "HDR: the scanner could not expose the second pass much longer; little gain");
+    if (got < 0.5) dse5400_logf(s, 1, "HDR: the scanner could not expose the second pass much longer; little gain");
 
     float *A = (float *)a.data;
     const float *B = (const float *)b.data;
@@ -207,9 +207,9 @@ int dsd4_scan_hdr(dsd4 *s, const dsd4_scan_params *sp, double ev, dsd4_image *im
     }
     /* share of the picture taken from the long pass: where HDR helps */
     for (int c = 0; c < ch; c++) used[c] *= 100.0 / ((double)w * h);
-    if (ch == 1) dsd4_logf(s, 1, "HDR: long pass used for %.0f%% of the picture", used[0]);
-    else dsd4_logf(s, 1, "HDR: long pass used for %.0f%%/%.0f%%/%.0f%% of the picture", used[0], used[1], used[2]);
-    dsd4_image_free(&b);
+    if (ch == 1) dse5400_logf(s, 1, "HDR: long pass used for %.0f%% of the picture", used[0]);
+    else dse5400_logf(s, 1, "HDR: long pass used for %.0f%%/%.0f%%/%.0f%% of the picture", used[0], used[1], used[2]);
+    dse5400_image_free(&b);
     if (!sp->raw) {
         /* processed output: the digital gain a normal scan applies, after the merge */
         const size_t n = (size_t)w * h;
@@ -223,5 +223,5 @@ int dsd4_scan_hdr(dsd4 *s, const dsd4_scan_params *sp, double ev, dsd4_image *im
         info->shift = shift;
         memcpy(info->ratio, ratio, sizeof ratio);
     }
-    return DSD4_OK;
+    return DSE5400_OK;
 }

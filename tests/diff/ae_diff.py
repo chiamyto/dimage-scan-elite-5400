@@ -32,18 +32,21 @@ ROOT = os.path.join(HERE, '..', '..')
 sys.path.insert(0, HERE)
 from emu import Emu, STACK_TOP  # noqa: E402
 
-AE = 0x10036090
+AE = int(os.environ.get('AE_ADDR', '0x100351d0'), 0)
 
 
 def build_driver():
     if os.environ.get('AE_DRIVER'):
         return os.environ['AE_DRIVER']
-    out = os.path.join(tempfile.gettempdir(), 'dsd4_ae_driver')
+    bdir = os.path.join(ROOT, 'build')
+    os.makedirs(bdir, exist_ok=True)
+    out = os.path.join(bdir, 'ae_driver')
     src = [os.path.join(HERE, 'ae_driver.c'), os.path.join(ROOT, 'src', 'minolta_ae.c')]
     deps = src + [os.path.join(ROOT, 'src', 'minolta_ae.h')]
+    cc = os.environ.get('CC', 'gcc')
     if not os.path.exists(out) or any(os.path.getmtime(s) > os.path.getmtime(out) for s in deps):
-        subprocess.check_call(['clang', '-O2', '-std=c11', '-ffp-contract=off',
-                               '-I' + os.path.join(ROOT, 'src')] + src + ['-o', out])
+        subprocess.check_call([cc, '-O2', '-std=c11', '-ffp-contract=off',
+                               '-I' + os.path.join(ROOT, 'src')] + src + ['-lm', '-o', out])
     return out
 
 
@@ -172,7 +175,7 @@ def gen_case(rng, idx, quick):
         film = rng.choice([1, 2, 9, 0x100, 0x200, 0x400, 0])
     mono = film == 10 and rng.random() < 0.5
     nch = 1 if mono else rng.choice([3, 3, 4])
-    product = rng.choice([3, 4, 8, 9, 11, 12, 8, 8])
+    product = rng.choice([11, 11, 11, 3, 4, 8, 9, 12])
     if idx % 25 == 7:  # colour negative with a product FUN_1003eff0 rejects
         film, w, h, area = 6, 96, 144, (0, 0, 96, 144)
     if rng.random() < 0.05 or idx % 25 == 7:
@@ -234,7 +237,9 @@ def run_port(drv, case, init):
     for p in case.planes:
         hdr += struct.pack('<7I', *p)
     hdr += init
-    with tempfile.NamedTemporaryFile(delete=False) as f:
+    bdir = os.path.join(ROOT, 'build')
+    os.makedirs(bdir, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=bdir, delete=False) as f:
         f.write(hdr)
         for b in case.bufs:
             d = b.tobytes() if sys.byteorder == 'little' else array.array('H', b).byteswap() or b.tobytes()
@@ -315,7 +320,7 @@ def main():
         else:
             rest.append(args[i])
             i += 1
-    lib = rest[0] if rest else os.path.join(ROOT, '..', 'DS_Dual4_extracted', 'MFSLib2891')
+    lib = rest[0] if rest else os.environ.get('ORIGINAL_MFSLIB', os.path.join(ROOT, '..', 'ds116e_extracted', 'CFMSupport', 'MFSLib'))
     m = Emu(lib)
     drv = build_driver()
     rng = random.Random(seed)

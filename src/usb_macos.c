@@ -1,27 +1,21 @@
 /*
- * IOKit user-space USB transport for the DiMAGE Scan Dual IV.
+ * IOKit user-space USB transport for the Minolta DiMAGE Scan Elite 5400
+ * (Mark I, Model 2890, USB 0686:400e, firmware product id "FS-V4").
  *
- * Functional port of the PowerPC Mach-O bundle MFSIOUsb2891.bundle
- * (MFSIOUsbInit / FindUsbDevices / MFSIOUsbExecCommand / TakeFeedBack).
- * The original bundle:
- *   - matched IOUSBDevice with idVendor 0x132b and the product id passed in
- *     by the caller (0x000a for the Dual IV),
- *   - opened the first interface and located its bulk-in, bulk-out and
- *     interrupt pipes,
- *   - for every command wrote a 10 byte zero padded CDB to bulk-out, then the
- *     data phase, then read a single status byte ("feedback") from bulk-in.
- *
- * This file does the same with the modern IOUSBLib user client API, which is
- * still supported on current macOS on both Apple silicon and Intel.  No kernel
- * extension is required: the scanner is a vendor-specific device that no
- * Apple driver claims, so user space can open it directly.
+ * Functional port of the PowerPC Mach-O bundle MFSIOUsb.bundle
+ * (_MFSIOUsbInit / _FindUsbDevices / _MFSIOUsbExecCommand / _TakeFeedBack).
+ * Coordinates cross-process exclusive access via advisory flock (usb.lock).
  */
+#ifdef __APPLE__
+
 #include "transport.h"
+#include "usb_lock.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/usb/IOUSBLib.h>
+#include <errno.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,14 +31,11 @@ struct usb_priv {
     UInt16  mps_in, mps_out;
 };
 
-/* Generous timeouts.  The original OS X bundle used untimed ReadPipe/WritePipe;
- * the classic Mac OS driver gave every command 60 s (0xE10 ticks).  Some
- * commands (warm-up, calibration reads, carriage moves) take a while before
- * the scanner returns status, so the status phase gets the longest timeout. */
+/* Generous timeouts for 5400 dpi + Grain Dissolver + IR passes. */
 #define CMD_TIMEOUT_MS     30000u
-#define DATA_TIMEOUT_MS   120000u
-#define STATUS_TIMEOUT_MS 180000u
-#define CHUNK              (256u * 1024u) /* multiple of every bulk max packet size */
+#define DATA_TIMEOUT_MS   180000u
+#define STATUS_TIMEOUT_MS 240000u
+#define CHUNK              (256u * 1024u)
 
 static void set_err(char *err, size_t n, const char *fmt, kern_return_t kr)
 {
@@ -58,7 +49,7 @@ static IOReturn recover_pipe(struct usb_priv *p, UInt8 pipe, IOReturn kr)
     return kr;
 }
 
-static int usb_exec(dsd4_transport *t, const uint8_t cdb[10], enum dsd4_dir dir,
+static int usb_exec(dse5400_transport *t, const uint8_t cdb[10], enum dse5400_dir dir,
                     void *data, size_t len, uint8_t *status)
 {
     struct usb_priv *p = t->priv;
@@ -66,12 +57,12 @@ static int usb_exec(dsd4_transport *t, const uint8_t cdb[10], enum dsd4_dir dir,
     uint8_t cmd[10];
     memcpy(cmd, cdb, 10);
 
-    /* 1. CDB (OutWithoutIntermediateData / first WritePipe of the other two) */
+    /* 1. CDB (always 10 bytes on bulk-OUT) */
     kr = (*p->intf)->WritePipeTO(p->intf, p->pipe_out, cmd, 10, CMD_TIMEOUT_MS, CMD_TIMEOUT_MS);
     if (kr != kIOReturnSuccess) { recover_pipe(p, p->pipe_out, kr); return -1; }
 
     /* 2. data phase */
-    if (dir == DSD4_DIR_OUT && len) {
+    if (dir == DSE5400_DIR_OUT && len) {
         uint8_t *b = data;
         size_t done = 0;
         while (done < len) {
@@ -80,7 +71,7 @@ static int usb_exec(dsd4_transport *t, const uint8_t cdb[10], enum dsd4_dir dir,
             if (kr != kIOReturnSuccess) { recover_pipe(p, p->pipe_out, kr); return -2; }
             done += n;
         }
-    } else if (dir == DSD4_DIR_IN && len) {
+    } else if (dir == DSE5400_DIR_IN && len) {
         uint8_t *b = data;
         size_t done = 0;
         while (done < len) {
@@ -89,12 +80,11 @@ static int usb_exec(dsd4_transport *t, const uint8_t cdb[10], enum dsd4_dir dir,
             if (kr != kIOReturnSuccess) { recover_pipe(p, p->pipe_in, kr); return -3; }
             if (n == 0) return -4;
             done += n;
-            /* a short packet ends the data phase; the status byte follows */
             if (done < len && n % (p->mps_in ? p->mps_in : 512)) break;
         }
     }
 
-    /* 3. status byte (TakeFeedBack: ReadPipe of 1 byte on bulk-in) */
+    /* 3. status byte (_TakeFeedBack: 1 byte on bulk-IN) */
     uint8_t st = 0xff;
     UInt32 sn = 1;
     kr = (*p->intf)->ReadPipeTO(p->intf, p->pipe_in, &st, &sn, STATUS_TIMEOUT_MS, STATUS_TIMEOUT_MS);
@@ -103,8 +93,9 @@ static int usb_exec(dsd4_transport *t, const uint8_t cdb[10], enum dsd4_dir dir,
     return 0;
 }
 
-static void usb_close(dsd4_transport *t)
+static void usb_close(dse5400_transport *t)
 {
+    if (!t) return;
     struct usb_priv *p = t->priv;
     if (p) {
         if (p->intf) {
@@ -116,6 +107,10 @@ static void usb_close(dsd4_transport *t)
             (*p->dev)->Release(p->dev);
         }
         free(p);
+    }
+    if (t->lock_fd >= 0) {
+        dse5400_usb_unlock(t->lock_fd);
+        t->lock_fd = -1;
     }
     free(t);
 }
@@ -150,11 +145,11 @@ static IntfIf open_first_interface(DevIf dev, char *err, size_t errlen)
     return intf;
 }
 
-int dsd4_usb_present(void)
+int dse5400_usb_present(void)
 {
     CFMutableDictionaryRef match = IOServiceMatching(kIOUSBDeviceClassName);
     if (!match) return 0;
-    SInt32 vid = DSD4_USB_VID, pid = DSD4_USB_PID;
+    SInt32 vid = DSE5400_USB_VID, pid = DSE5400_USB_PID;
     CFNumberRef nv = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &vid);
     CFNumberRef np = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pid);
     CFDictionarySetValue(match, CFSTR(kUSBVendorID), nv);
@@ -170,11 +165,28 @@ int dsd4_usb_present(void)
     return n > 0;
 }
 
-dsd4_transport *dsd4_usb_open(char *err, size_t errlen)
+static dse5400_transport *usb_open_impl(int nonblock, char *err, size_t errlen)
 {
+    int lock_fd = -1;
+    int lr = dse5400_usb_lock(nonblock, &lock_fd);
+    if (lr != 0) {
+        if (err && errlen) {
+            if (lr == EWOULDBLOCK)
+                snprintf(err, errlen, "scanner USB lock is held by another process (busy)");
+            else
+                snprintf(err, errlen, "cannot acquire usb.lock (errno %d)", lr);
+        }
+        errno = lr > 0 ? lr : EIO;
+        return NULL;
+    }
+
     CFMutableDictionaryRef match = IOServiceMatching(kIOUSBDeviceClassName);
-    if (!match) { set_err(err, errlen, "IOServiceMatching failed (0x%x)", 0); return NULL; }
-    SInt32 vid = DSD4_USB_VID, pid = DSD4_USB_PID;
+    if (!match) {
+        dse5400_usb_unlock(lock_fd);
+        set_err(err, errlen, "IOServiceMatching failed (0x%x)", 0);
+        return NULL;
+    }
+    SInt32 vid = DSE5400_USB_VID, pid = DSE5400_USB_PID;
     CFNumberRef nv = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &vid);
     CFNumberRef np = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pid);
     CFDictionarySetValue(match, CFSTR(kUSBVendorID), nv);
@@ -183,8 +195,12 @@ dsd4_transport *dsd4_usb_open(char *err, size_t errlen)
     CFRelease(np);
 
     io_iterator_t it = 0;
-    kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &it); /* consumes match */
-    if (kr != KERN_SUCCESS) { set_err(err, errlen, "IOServiceGetMatchingServices failed (0x%x)", kr); return NULL; }
+    kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, match, &it);
+    if (kr != KERN_SUCCESS) {
+        dse5400_usb_unlock(lock_fd);
+        set_err(err, errlen, "IOServiceGetMatchingServices failed (0x%x)", kr);
+        return NULL;
+    }
 
     DevIf dev = NULL;
     io_service_t svc;
@@ -200,14 +216,18 @@ dsd4_transport *dsd4_usb_open(char *err, size_t errlen)
     }
     IOObjectRelease(it);
     if (!dev) {
-        set_err(err, errlen, "DiMAGE Scan Dual IV (USB 132b:000a) not found%.0x", 0);
+        dse5400_usb_unlock(lock_fd);
+        set_err(err, errlen, "DiMAGE Scan Elite 5400 (USB 0686:400e) not found%.0x", 0);
+        errno = ENODEV;
         return NULL;
     }
 
     kr = (*dev)->USBDeviceOpen(dev);
     if (kr != kIOReturnSuccess) {
         (*dev)->Release(dev);
+        dse5400_usb_unlock(lock_fd);
         set_err(err, errlen, "cannot open scanner (another app has it open?) IOReturn 0x%x", kr);
+        errno = (kr == kIOReturnExclusiveAccess) ? EWOULDBLOCK : EIO;
         return NULL;
     }
 
@@ -220,13 +240,20 @@ dsd4_transport *dsd4_usb_open(char *err, size_t errlen)
     }
 
     IntfIf intf = open_first_interface(dev, err, errlen);
-    if (!intf) { (*dev)->USBDeviceClose(dev); (*dev)->Release(dev); return NULL; }
+    if (!intf) {
+        (*dev)->USBDeviceClose(dev);
+        (*dev)->Release(dev);
+        dse5400_usb_unlock(lock_fd);
+        return NULL;
+    }
     kr = (*intf)->USBInterfaceOpen(intf);
     if (kr != kIOReturnSuccess) {
         (*intf)->Release(intf);
         (*dev)->USBDeviceClose(dev);
         (*dev)->Release(dev);
+        dse5400_usb_unlock(lock_fd);
         set_err(err, errlen, "cannot open scanner interface IOReturn 0x%x", kr);
+        errno = (kr == kIOReturnExclusiveAccess) ? EWOULDBLOCK : EIO;
         return NULL;
     }
 
@@ -244,10 +271,11 @@ dsd4_transport *dsd4_usb_open(char *err, size_t errlen)
         else if (type == kUSBBulk && direction == kUSBOut && !p->pipe_out) { p->pipe_out = i; p->mps_out = mps; }
         else if (type == kUSBInterrupt && !p->pipe_irq) p->pipe_irq = i;
     }
-    dsd4_transport *t = calloc(1, sizeof *t);
+    dse5400_transport *t = calloc(1, sizeof *t);
     t->priv = p;
     t->exec = usb_exec;
     t->close = usb_close;
+    t->lock_fd = lock_fd;
     if (!p->pipe_in || !p->pipe_out) {
         set_err(err, errlen, "scanner has no bulk in/out pipe pair%.0x", 0);
         usb_close(t);
@@ -255,6 +283,18 @@ dsd4_transport *dsd4_usb_open(char *err, size_t errlen)
     }
     snprintf(t->description, sizeof t->description,
              "USB %04x:%04x bulk-in %u (mps %u) bulk-out %u (mps %u)",
-             DSD4_USB_VID, DSD4_USB_PID, p->pipe_in, p->mps_in, p->pipe_out, p->mps_out);
+             DSE5400_USB_VID, DSE5400_USB_PID, p->pipe_in, p->mps_in, p->pipe_out, p->mps_out);
     return t;
 }
+
+dse5400_transport *dse5400_usb_open(char *err, size_t errlen)
+{
+    return usb_open_impl(0, err, errlen);
+}
+
+dse5400_transport *dse5400_usb_open_nb(char *err, size_t errlen)
+{
+    return usb_open_impl(1, err, errlen);
+}
+
+#endif /* __APPLE__ */

@@ -529,8 +529,8 @@ void avl_temp_scan_parameter(dse5400 *s, sp_t *p, int diffuser, int dblclk)
     }
     p->lines = 1;
     p->ulx = p->uly = 0;
-    p->length = (uint16_t)((p->xres + p->lines * 300u - 1) / p->xres);
-    p->width  = (uint16_t)((p->yres + p->pixels * 300u - 1) / p->yres);
+    p->length = p->lines;
+    p->width  = p->pixels;
     if (!p->length) p->length = 1;
     p->mode = 4;
     p->b0d = 0;
@@ -670,7 +670,7 @@ int avl_do_setup_v4(dse5400 *s, dse5400_progress_fn cb, void *ud)
             if (pass == 1 && i == 2) s->calibrating = 0; /* matches MFSBaseLib 0x1318ec */
 
             uint8_t fmt[CAL_FMT_LEN];
-            if (!avl_get_calibration_format(s, fmt) || !av_is_ready(s, 0x168)) { ok = 0; break; }
+            if (!avl_get_calibration_format(s, fmt)) { ok = 0; break; }
             uint32_t count = 0;
             uint8_t dtc = (pass == 0) ? DT_CALIB_DARK
                         : ((s->image_mode == 4 || (be32(fmt + 4) & 0x80000)) ? DT_CALIB_COLOR : DT_CALIB_GRAY);
@@ -683,6 +683,9 @@ int avl_do_setup_v4(dse5400 *s, dse5400_progress_fn cb, void *ud)
             s->cal_count = count;
 
             if (pass == 0) {
+                uint32_t ability = be32(fmt + 4);
+                if (ability & 0x40000) cal_dark_shading(s, fmt, count, avg);
+                cal_dark_smooth(avg, count, ch);
                 tmp_dark[i] = avg;
                 tmp_count[i] = count;
             } else {
@@ -696,9 +699,6 @@ int avl_do_setup_v4(dse5400 *s, dse5400_progress_fn cb, void *ud)
                     tmp_dark[i] = dark;
                 }
                 if (!dark) { free(avg); s->last_error = AVE_NOMEM; ok = 0; break; }
-                uint32_t ability = be32(fmt + 4);
-                if (ability & 0x40000) cal_dark_shading(s, fmt, count, dark);
-                cal_dark_smooth(dark, count, ch);
                 cal_white_shading(s, fmt, count, avg);
 
                 uint16_t (*dbank)[SHD_W] = (i == 0) ? s->dark_dblclk : (i == 1) ? s->dark_diffuser : s->dark;
@@ -761,6 +761,7 @@ int avl_initialize_scanner(dse5400 *s)
         if (s->state == 1 || s->state == 0) {
             s->ability_valid = 0;
             ok = do_initialize_scanner(s, NULL, NULL);
+            if (ok == 1) ok = avl_paper_feed(s);
         }
     }
     return ok;
@@ -975,8 +976,8 @@ int avl_set_scan_parameter(dse5400 *s, const sp_t *in)
     s->xscale = 0;
     if (s->ab.f64 & 8) {
         p.b0d = 0;
-        /* [0x1343a4..0x134400]: skip SetOpticalControl when calibrating or manual_focus_keep */
-        if (!s->calibrating && !p.manual_focus_keep) {
+        /* [0x1343a4..0x134400]: skip SetOpticalControl when calibrating, manual_focus_keep, or focus_mode */
+        if (!s->calibrating && !p.manual_focus_keep && !p.focus_mode) {
             if (!avl_set_optical_control(s, p.focus, (p.flags & SPF_0080) ? 1 : 0))
                 return 0;
         }
@@ -1453,7 +1454,7 @@ static int allocate_pack_buf(dse5400 *s)
     s->saved_scan_line_bytes = s->scan_line_bytes;
     if (!s->scan_line_bytes) return 0;
 
-    uint32_t cap = s->flag4000 ? 0x18000u : 0x18000u; /* 98,304 B >= 3 * 31,392 */
+    uint32_t cap = s->flag4000 ? 0xa000u : 0x10000u; /* matches MFSBaseLib 0x122254/0x122270 */
     if (s->ir_mode) {
         uint32_t wire_mult = s->multisample ? 3u : 2u;
         uint32_t per_line_wire = (uint32_t)s->scan_line_bytes * wire_mult;
@@ -1819,19 +1820,19 @@ int avl_download_firmware(dse5400 *s, const char *path, int *downloaded)
     long i = 0;
     while (i < size && !(i + 5 <= size && memcmp(img + i, DSE5400_FW_PRODUCT_ID, 5) == 0)) i++;
     long v = i + 0x10; /* FS-V4 version offset relative to "FS-V4" */
-    int newer_or_same = 1;
+    int newer = 1;
     if (i < size && v + 3 < size) {
-        if (img[v] < q[32]) newer_or_same = 0;
+        if (img[v] < q[32]) newer = 0;
         else if (img[v] == q[32]) {
-            if (img[v + 2] < q[34]) newer_or_same = 0;
-            else if (img[v + 2] == q[34] && img[v + 3] < q[35]) newer_or_same = 0;
+            if (img[v + 2] < q[34]) newer = 0;
+            else if (img[v + 2] == q[34] && img[v + 3] <= q[35]) newer = 0;
         }
     } else if (i >= size) {
         free(img);
         s->last_error = AVE_FW_FILE;
         return 0;
     }
-    if (!newer_or_same) {
+    if (!newer) {
         free(img);
         av_test_unit_ready(s);
         av_delay_ticks(0xb4);

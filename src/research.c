@@ -1,41 +1,41 @@
 /*
- * "dsd4 research": measurements that decide whether multi-pass
+ * "dse5400 research": measurements that decide whether multi-pass
  * super-resolution can add real detail on this scanner.
  *
- *   nyquist  is there detail above the noise near the 3200 dpi sampling limit?
+ *   nyquist  is there detail above the noise near the 5400 dpi sampling limit?
  *   focus    how far does a focus change move the image (magnification), and
  *            how much sharpness does it cost?
  *   jitter   do repeated passes land at different sub-line positions?
- *   yres     does the scanner accept a vertical resolution above 3200 dpi
+ *   yres     does the scanner accept a vertical resolution above 5400 dpi
  *            (finer motor steps), and is the result really oversampled?
  *
  * Every test only scans; nothing on the scanner changes permanently.
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 #include "superres.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define FW 3120   /* frame width at 3200 dpi */
-#define FH 4680
+#define FW 5232   /* frame width at 5400 dpi */
+#define FH 7800
 
 typedef struct {
-    dsd4 *s;
-    dsd4_scan_params base; /* film, focus resolved, frame already selected */
+    dse5400 *s;
+    dse5400_scan_params base; /* film, focus resolved, frame already selected */
     FILE *rep;
     const char *outdir;
-    dsd4_progress_fn cb;
+    dse5400_progress_fn cb;
     void *ud;
     int gate_nyquist, gate_yres, gate_jitter, gate_focus; /* -1 not run, 0/1 */
 } rctx;
 
-/* one raw float strip at 3200 dpi */
-static int strip(rctx *r, int x, int y, int w, int h, int focus, int samples, float *var, dsd4_image *im)
+/* one raw float strip at 5400 dpi */
+static int strip(rctx *r, int x, int y, int w, int h, int focus, int samples, float *var, dse5400_image *im)
 {
-    dsd4_scan_params p = r->base;
-    p.dpi = 3200;
+    dse5400_scan_params p = r->base;
+    p.dpi = 5400;
     p.preview = 0;
     p.raw = 1;
     p.float_out = 1;
@@ -47,17 +47,17 @@ static int strip(rctx *r, int x, int y, int w, int h, int focus, int samples, fl
     p.w = (w + 3) & ~3;
     p.h = h;
     r->s->dbg_var = var;
-    int e = dsd4_scan(r->s, &p, im, r->cb, r->ud);
+    int e = dse5400_scan(r->s, &p, im, r->cb, r->ud);
     r->s->dbg_var = NULL;
     return e;
 }
 
-static void save(rctx *r, const dsd4_image *im, const char *name)
+static void save(rctx *r, const dse5400_image *im, const char *name)
 {
     if (!r->outdir) return;
     char path[1024];
     snprintf(path, sizeof path, "%s/%s.dng", r->outdir, name);
-    if (dsd4_write_dng(im, path, 16, NULL, 0) == DSD4_OK) fprintf(r->rep, "  saved %s\n", path);
+    if (dse5400_write_dng(im, path, 16, NULL, 0) == DSE5400_OK) fprintf(r->rep, "  saved %s\n", path);
 }
 
 /* mean power spectrum of rows (horiz) or columns of a plane, Hann window;
@@ -96,7 +96,7 @@ static void spectrum(const sr_plane *p, int horiz, double band[10], double *win_
     free(pw);
 }
 
-static double mean_var_green(const float *var, const dsd4_image *im, int samples)
+static double mean_var_green(const float *var, const dse5400_image *im, int samples)
 {
     const int ch = im->channels, c = ch == 3 ? 1 : 0;
     double s = 0;
@@ -109,16 +109,16 @@ static double mean_var_green(const float *var, const dsd4_image *im, int samples
 
 static int test_nyquist(rctx *r)
 {
-    fprintf(r->rep, "\n[nyquist] detail near the 3200 dpi sampling limit\n");
+    fprintf(r->rep, "\n[nyquist] detail near the 5400 dpi sampling limit\n");
     const int w = 1024, h = 512, x = FW / 2 - w / 2, y = FH / 2 - h / 2, S = 8;
     float *var = malloc((size_t)w * h * 3 * sizeof *var);
-    if (!var) return DSD4_ERR_NOMEM;
-    dsd4_image im;
+    if (!var) return DSE5400_ERR_NOMEM;
+    dse5400_image im;
     int e = strip(r, x, y, w, h, r->base.focus, S, var, &im);
     if (e) { free(var); return e; }
     save(r, &im, "nyquist-8x");
     sr_plane p;
-    if (sr_plane_from_image(&im, &p)) { free(var); dsd4_image_free(&im); return DSD4_ERR_NOMEM; }
+    if (sr_plane_from_image(&im, &p)) { free(var); dse5400_image_free(&im); return DSE5400_ERR_NOMEM; }
     const double nv = mean_var_green(var, &im, S);
     double best = 0;
     for (int dir = 0; dir < 2; dir++) {
@@ -135,11 +135,11 @@ static int test_nyquist(rctx *r)
     r->gate_nyquist = best >= 2.0;
     fprintf(r->rep, "  => %s\n", r->gate_nyquist
             ? "there is detail at the sampling limit: extra sample positions can recover some of it"
-            : "the optics already limit below 3200 dpi: more sample positions cannot add detail");
+            : "the optics already limit below 5400 dpi: more sample positions cannot add detail");
     free(p.v);
     free(var);
-    dsd4_image_free(&im);
-    return DSD4_OK;
+    dse5400_image_free(&im);
+    return DSE5400_OK;
 }
 
 /* ------------------------------------------------------- registration */
@@ -216,15 +216,15 @@ static int test_focus(rctx *r)
     shift_fit fit[N];
     double sh[N];
     for (int k = 0; k < N; k++) {
-        dsd4_image im;
+        dse5400_image im;
         int f = r->base.focus + off[k];
         if (f < -200) f = -200;
         if (f > 200) f = 200;
         int e = strip(r, 0, y, FW, h, f, 1, NULL, &im);
         if (e) { free(first.v); return e; }
-        if (sr_plane_from_image(&im, &p)) { dsd4_image_free(&im); free(first.v); return DSD4_ERR_NOMEM; }
+        if (sr_plane_from_image(&im, &p)) { dse5400_image_free(&im); free(first.v); return DSE5400_ERR_NOMEM; }
         if (k == 0) save(r, &im, "focus-best");
-        dsd4_image_free(&im);
+        dse5400_image_free(&im);
         sh[k] = sr_sharpness(&p);
         if (k == 0) { first = p; memset(&fit[0], 0, sizeof fit[0]); continue; }
         fit_shifts(&first, &p, 0, &fit[k]);
@@ -269,7 +269,7 @@ static int test_focus(rctx *r)
     fprintf(r->rep, "  => %s\n", r->gate_focus
             ? "focus changes can supply horizontal sub-pixel phases over most of the frame"
             : "focus changes shift too little inside the depth of field: horizontal gain limited to the edges");
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* ---------------------------------------------------------------- A3 */
@@ -282,11 +282,11 @@ static int test_jitter(rctx *r)
     sr_plane ref = { 0 }, p;
     double dy[N] = { 0 }, dx[N] = { 0 };
     for (int k = 0; k < N; k++) {
-        dsd4_image im;
+        dse5400_image im;
         int e = strip(r, x, y, w, h, r->base.focus, 1, NULL, &im);
         if (e) { free(ref.v); return e; }
-        if (sr_plane_from_image(&im, &p)) { dsd4_image_free(&im); free(ref.v); return DSD4_ERR_NOMEM; }
-        dsd4_image_free(&im);
+        if (sr_plane_from_image(&im, &p)) { dse5400_image_free(&im); free(ref.v); return DSE5400_ERR_NOMEM; }
+        dse5400_image_free(&im);
         if (k == 0) { ref = p; continue; }
         shift_fit fit;
         fit_shifts(&ref, &p, x, &fit);
@@ -316,12 +316,12 @@ static int test_jitter(rctx *r)
     fprintf(r->rep, "  => %s\n", r->gate_jitter
             ? "passes land at different sub-line phases: usable for vertical super-resolution"
             : "passes repeat to within a fraction of a line: no free vertical phases");
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* ---------------------------------------------------------------- A4 */
 
-/* vertical geometry of scan b against a 3200 dpi reference a (same columns):
+/* vertical geometry of scan b against a 5400 dpi reference a (same columns):
  * the 3200 lines per b line (k) and the start offset, by correlation of
  * low-passed copies */
 static double match_vertical(const sr_plane *a, const sr_plane *b, double *k_out, double *y0_out)
@@ -350,43 +350,43 @@ static double match_vertical(const sr_plane *a, const sr_plane *b, double *k_out
 
 static int test_yres(rctx *r)
 {
-    fprintf(r->rep, "\n[yres] vertical resolution above 3200 dpi (finer motor steps)\n");
+    fprintf(r->rep, "\n[yres] vertical resolution above 5400 dpi (finer motor steps)\n");
     const int w = 1024, h = 128, x = FW / 2 - w / 2, y = FH / 2 - h / 2, S = 4;
     r->gate_yres = 0;
-    /* 3200 dpi reference around the probe area, tall enough for a probe that
+    /* 5400 dpi reference around the probe area, tall enough for a probe that
      * steps a whole 3200 line per line (2x the requested height) */
-    dsd4_image ri;
+    dse5400_image ri;
     int e = strip(r, x, y - h / 2, w, 3 * h, r->base.focus, 1, NULL, &ri);
     if (e) return e;
     sr_plane ref;
-    if (sr_plane_from_image(&ri, &ref)) { dsd4_image_free(&ri); return DSD4_ERR_NOMEM; }
-    dsd4_image_free(&ri);
+    if (sr_plane_from_image(&ri, &ref)) { dse5400_image_free(&ri); return DSE5400_ERR_NOMEM; }
+    dse5400_image_free(&ri);
     sr_blur(&ref, 1.2);
     static const int yrs[] = { 4800, 6400 };
     for (int i = 0; i < 2; i++) {
         const int yr = yrs[i];
         const int lines = h * yr / 3200;
         float *var = malloc((size_t)w * lines * 3 * sizeof *var);
-        if (!var) { free(ref.v); return DSD4_ERR_NOMEM; }
-        dsd4_image im;
+        if (!var) { free(ref.v); return DSE5400_ERR_NOMEM; }
+        dse5400_image im;
         r->s->probe_yres = (uint16_t)yr;
         e = strip(r, x, y, w, h, r->base.focus, S, var, &im);
         r->s->probe_yres = 0;
         if (e) {
             if (r->s->last_error)
                 fprintf(r->rep, "  %d dpi: refused by the scanner (code 0x%02x: %s)\n", yr, r->s->last_error,
-                        dsd4_scanner_error_text(r->s->last_error));
+                        dse5400_scanner_error_text(r->s->last_error));
             else
-                fprintf(r->rep, "  %d dpi: refused by the scanner (%s)\n", yr, dsd4_strerror(e));
+                fprintf(r->rep, "  %d dpi: refused by the scanner (%s)\n", yr, dse5400_strerror(e));
             free(var);
-            dsd4_home(r->s);
+            dse5400_home(r->s);
             continue;
         }
         char name[32];
         snprintf(name, sizeof name, "yres-%d", yr);
         save(r, &im, name);
         sr_plane p;
-        if (sr_plane_from_image(&im, &p)) { free(var); dsd4_image_free(&im); free(ref.v); return DSD4_ERR_NOMEM; }
+        if (sr_plane_from_image(&im, &p)) { free(var); dse5400_image_free(&im); free(ref.v); return DSE5400_ERR_NOMEM; }
         sr_blur(&p, 1.2);
         double k = 0, y0 = 0;
         const double c = match_vertical(&ref, &p, &k, &y0);
@@ -398,31 +398,31 @@ static int test_yres(rctx *r)
         if (real) r->gate_yres = 1;
         free(p.v);
         free(var);
-        dsd4_image_free(&im);
+        dse5400_image_free(&im);
     }
     free(ref.v);
     fprintf(r->rep, "  => %s\n", r->gate_yres
             ? "the scanner oversamples vertically: one pass gives finer vertical sampling"
             : "no vertical oversampling from the window resolution");
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
-int dsd4_research(dsd4 *s, const dsd4_scan_params *sp, const char *which, const char *outdir, FILE *report,
-                  dsd4_progress_fn cb, void *ud)
+int dse5400_research(dse5400 *s, const dse5400_scan_params *sp, const char *which, const char *outdir, FILE *report,
+                  dse5400_progress_fn cb, void *ud)
 {
     rctx r = { s, *sp, report, outdir, cb, ud, -1, -1, -1, -1 };
     int e;
     if (r.base.frame > 0) {
-        if ((e = dsd4_select_frame(s, r.base.frame))) return e;
+        if ((e = dse5400_select_frame(s, r.base.frame))) return e;
         r.base.frame = 0;
     }
-    if (r.base.focus == DSD4_FOCUS_AUTO) {
+    if (r.base.focus == DSE5400_FOCUS_AUTO) {
         int best = 0;
-        if ((e = dsd4_autofocus(s, &r.base, &best, cb, ud))) return e;
+        if ((e = dse5400_autofocus(s, &r.base, &best, cb, ud))) return e;
         r.base.focus = best;
     }
     const int all = !strcmp(which, "all");
-    fprintf(report, "dsd4 research: film type %d, focus %d\n", (int)r.base.film, r.base.focus);
+    fprintf(report, "dse5400 research: film type %d, focus %d\n", (int)r.base.film, r.base.focus);
     if ((all || !strcmp(which, "nyquist")) && (e = test_nyquist(&r))) return e;
     if ((all || !strcmp(which, "focus")) && (e = test_focus(&r))) return e;
     if ((all || !strcmp(which, "jitter")) && (e = test_jitter(&r))) return e;
@@ -433,56 +433,56 @@ int dsd4_research(dsd4 *s, const dsd4_scan_params *sp, const char *which, const 
     if (r.gate_yres >= 0) fprintf(report, "  G2 vertical oversampling via window:      %s\n", st[r.gate_yres]);
     if (r.gate_jitter >= 0) fprintf(report, "     vertical phases from pass jitter:      %s\n", st[r.gate_jitter]);
     if (r.gate_focus >= 0) fprintf(report, "  G3 horizontal phases from focus changes:  %s\n", st[r.gate_focus]);
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* ------------------------------------------------- calibration: MTF, noise */
 
-static int prep(dsd4 *s, const dsd4_scan_params *sp, rctx *r)
+static int prep(dse5400 *s, const dse5400_scan_params *sp, rctx *r)
 {
     int e;
     if (r->base.frame > 0) {
-        if ((e = dsd4_select_frame(s, r->base.frame))) return e;
+        if ((e = dse5400_select_frame(s, r->base.frame))) return e;
         r->base.frame = 0;
     }
-    if (r->base.focus == DSD4_FOCUS_AUTO) {
+    if (r->base.focus == DSE5400_FOCUS_AUTO) {
         int best = 0;
-        if ((e = dsd4_autofocus(s, &r->base, &best, r->cb, r->ud))) return e;
+        if ((e = dse5400_autofocus(s, &r->base, &best, r->cb, r->ud))) return e;
         r->base.focus = best;
     }
     (void)sp;
     return 0;
 }
 
-/* MTF50 (cycles/px) of the edge in a 3200 dpi strip at a focus; -1: none */
+/* MTF50 (cycles/px) of the edge in a 5400 dpi strip at a focus; -1: none */
 static double strip_mtf50(rctx *r, int t, int cx, int cy, int focus)
 {
     const int w = t ? 1024 : 384, h = t ? 384 : 1024;
     int x = cx - w / 2, y = cy - h / 2;
     x = x < 0 ? 0 : x + w > 3120 ? 3120 - w : x;
     y = y < 0 ? 0 : y + h > 4680 ? 4680 - h : y;
-    dsd4_image im;
+    dse5400_image im;
     if (strip(r, x, y, w, h, focus, 2, NULL, &im)) return -1;
     im.dpi = 3200;
-    dsd4_mtf_profile pr;
-    double m = dsd4_measure_edge_mtf(&im, &pr, NULL) == DSD4_OK && pr.measured[t] ? pr.mtf50[t] : -1;
-    dsd4_image_free(&im);
+    dse5400_mtf_profile pr;
+    double m = dse5400_measure_edge_mtf(&im, &pr, NULL) == DSE5400_OK && pr.measured[t] ? pr.mtf50[t] : -1;
+    dse5400_image_free(&im);
     return m;
 }
 
-int dsd4_research_mtf(dsd4 *s, const dsd4_scan_params *sp, const char *outdir, dsd4_mtf_profile pr[2], FILE *report,
-                      dsd4_progress_fn cb, void *ud)
+int dse5400_research_mtf(dse5400 *s, const dse5400_scan_params *sp, const char *outdir, dse5400_mtf_profile pr[2], FILE *report,
+                      dse5400_progress_fn cb, void *ud)
 {
     rctx r = { s, *sp, report, outdir, cb, ud, -1, -1, -1, -1 };
     int e;
     if (r.base.frame > 0) {
-        if ((e = dsd4_select_frame(s, r.base.frame))) return e;
+        if ((e = dse5400_select_frame(s, r.base.frame))) return e;
         r.base.frame = 0;
     }
-    fprintf(report, "dsd4 research mtf: razor blade\n");
+    fprintf(report, "dse5400 research mtf: razor blade\n");
     /* 1. find the blade: the whole frame at 800 dpi */
-    const int f0 = r.base.focus == DSD4_FOCUS_AUTO ? 0 : r.base.focus;
-    dsd4_scan_params q = r.base;
+    const int f0 = r.base.focus == DSE5400_FOCUS_AUTO ? 0 : r.base.focus;
+    dse5400_scan_params q = r.base;
     q.dpi = 800;
     q.raw = 1;
     q.float_out = 1;
@@ -490,26 +490,26 @@ int dsd4_research_mtf(dsd4 *s, const dsd4_scan_params *sp, const char *outdir, d
     q.preview = 0;
     q.multi_sample = 1;
     q.x = q.y = q.w = q.h = 0;
-    dsd4_image lo;
-    if ((e = dsd4_scan(s, &q, &lo, cb, ud))) return e;
+    dse5400_image lo;
+    if ((e = dse5400_scan(s, &q, &lo, cb, ud))) return e;
     double ex, ey;
     int t = -1, len = 0, best_len = 0;
     for (int d = 0; d < 2; d++) {
         double x, y;
-        if (!dsd4_find_edge(&lo, d, &x, &y, &len) && len > best_len) { best_len = len; t = d; ex = x; ey = y; }
+        if (!dse5400_find_edge(&lo, d, &x, &y, &len) && len > best_len) { best_len = len; t = d; ex = x; ey = y; }
     }
     const double k = 3200.0 / lo.dpi;
-    dsd4_image_free(&lo);
+    dse5400_image_free(&lo);
     if (t < 0) {
         fprintf(report, "  no slanted edge: put a razor blade in a slide mount, its edge turned 2-20 degrees\n"
                         "  from the mount's sides (a corner in the window measures both directions)\n");
-        return DSD4_ERR_PARAM;
+        return DSE5400_ERR_PARAM;
     }
     const int cx = (int)(ex * k), cy = (int)(ey * k);
     fprintf(report, "  edge %s at (%d, %d)\n", t ? "near-horizontal" : "near-vertical", cx, cy);
     /* 2. focus: autofocus does not lock on a blade; sweep, MTF50 on a strip */
     int focus = r.base.focus;
-    if (focus == DSD4_FOCUS_AUTO) {
+    if (focus == DSE5400_FOCUS_AUTO) {
         double bm = -1;
         int bf = 0;
         for (int f = -150; f <= 210; f += 30) {
@@ -530,17 +530,17 @@ int dsd4_research_mtf(dsd4 *s, const dsd4_scan_params *sp, const char *outdir, d
     for (int i = 0; i < 2; i++) {
         const int samples = i ? (r.base.multi_sample > 1 ? r.base.multi_sample : 2) : 1;
         fprintf(report, "  %s:\n", i ? "multi-sampled (the carriage stops for each line)" : "single reads");
-        dsd4_image im;
+        dse5400_image im;
         if ((e = strip(&r, 0, 0, 3120, 4680, focus, samples, NULL, &im))) return e;
         im.dpi = 3200;
         save(&r, &im, i ? "mtf-blade-multi" : "mtf-blade-1x");
-        e = dsd4_measure_edge_mtf(&im, &pr[i], report);
-        dsd4_image_free(&im);
+        e = dse5400_measure_edge_mtf(&im, &pr[i], report);
+        dse5400_image_free(&im);
         if (e) return e;
         pr[i].samples = samples;
         pr[i].focus = focus;
     }
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* ------------------------------------------- MTF across, from film grain */
@@ -552,7 +552,7 @@ typedef struct { int x, y; } tile_t;
 /* average axis spectra of the grain on the given tiles: nx[c][k] across
  * (frequency along x, fy ~ 0), ny[c][k] along; minus the sensor noise
  * expected there (one read's variance / samples, its spectrum shape) */
-static void grain_axes(const dsd4_image *im, const tile_t *t, int nt, const dsd4_noise_profile *np, int samples,
+static void grain_axes(const dse5400_image *im, const tile_t *t, int nt, const dse5400_noise_profile *np, int samples,
                        double nx[3][GT / 2 + 1], double ny[3][GT / 2 + 1], double sx[3][GT / 2 + 1],
                        double sy[3][GT / 2 + 1])
 {
@@ -589,7 +589,7 @@ static void grain_axes(const dsd4_image *im, const tile_t *t, int nt, const dsd4
                 sr_fft(rr, ii, GT, 0);
                 for (int y = 0; y < GT; y++) { re[y * GT + x] = rr[y]; im_[y * GT + x] = ii[y]; }
             }
-            const double vs = np && np->valid ? dsd4_noise_var(np, c, m) / samples : 0;
+            const double vs = np && np->valid ? dse5400_noise_var(np, c, m) / samples : 0;
             for (int k = 1; k <= GT / 2; k++) {
                 double ax = 0, ay = 0;
                 for (int d = -1; d <= 1; d++) {
@@ -599,8 +599,8 @@ static void grain_axes(const dsd4_image *im, const tile_t *t, int nt, const dsd4
                 }
                 nx[c][k] += ax / 3 / ws;
                 ny[c][k] += ay / 3 / ws;
-                const double f = (double)k / GT, b = f / 0.5 * (DSD4_NPS_BINS - 1);
-                const int bi = (int)b < DSD4_NPS_BINS - 1 ? (int)b : DSD4_NPS_BINS - 2;
+                const double f = (double)k / GT, b = f / 0.5 * (DSE5400_NPS_BINS - 1);
+                const int bi = (int)b < DSE5400_NPS_BINS - 1 ? (int)b : DSE5400_NPS_BINS - 2;
                 double shx = 1, shy = 1;
                 if (np && np->valid) {
                     shx = np->shape_x[bi] + (b - bi) * (np->shape_x[bi + 1] - np->shape_x[bi]);
@@ -618,19 +618,19 @@ static void grain_axes(const dsd4_image *im, const tile_t *t, int nt, const dsd4
     free(re); free(im_); free(rr); free(ii);
 }
 
-int dsd4_research_grain(dsd4 *s, const dsd4_scan_params *sp, const char *outdir, const dsd4_noise_profile *np,
-                        dsd4_mtf_profile pr[2], FILE *report, dsd4_progress_fn cb, void *ud)
+int dse5400_research_grain(dse5400 *s, const dse5400_scan_params *sp, const char *outdir, const dse5400_noise_profile *np,
+                        dse5400_mtf_profile pr[2], FILE *report, dse5400_progress_fn cb, void *ud)
 {
     rctx r = { s, *sp, report, outdir, cb, ud, -1, -1, -1, -1 };
     int e = prep(s, sp, &r);
     if (e) return e;
-    fprintf(report, "dsd4 research grain: the scanner's MTF across, from film grain (focus %d)\n", r.base.focus);
+    fprintf(report, "dse5400 research grain: the scanner's MTF across, from film grain (focus %d)\n", r.base.focus);
     if (!np || !np->valid) fprintf(report, "  (no sensor noise profile: grain taken as is; run research noise first)\n");
     const int ms = r.base.multi_sample > 1 ? r.base.multi_sample : 4;
-    dsd4_image im[2];
+    dse5400_image im[2];
     for (int i = 1; i >= 0; i--) {
         if ((e = strip(&r, 0, 0, 3120, 4680, r.base.focus, i ? ms : 1, NULL, &im[i]))) {
-            if (i == 0) dsd4_image_free(&im[1]);
+            if (i == 0) dse5400_image_free(&im[1]);
             return e;
         }
         save(&r, &im[i], i ? "grain-multi" : "grain-1x");
@@ -641,7 +641,7 @@ int dsd4_research_grain(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
     const int tw = (W - 2 * GT) / GT, th = (H - 2 * GT) / GT;
     tile_t *t = malloc((size_t)tw * th * sizeof *t);
     double *fl = malloc((size_t)tw * th * sizeof *fl);
-    if (!t || !fl) { free(t); free(fl); dsd4_image_free(&im[0]); dsd4_image_free(&im[1]); return DSD4_ERR_NOMEM; }
+    if (!t || !fl) { free(t); free(fl); dse5400_image_free(&im[0]); dse5400_image_free(&im[1]); return DSE5400_ERR_NOMEM; }
     int nt = 0;
     for (int ty = 0; ty < th; ty++)
         for (int tx = 0; tx < tw; tx++) {
@@ -674,15 +674,15 @@ int dsd4_research_grain(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
     free(fl);
     if (nt < 16) {
         fprintf(report, "  too few flat areas: use a frame with sky, a wall or blank film\n");
-        free(t); dsd4_image_free(&im[0]); dsd4_image_free(&im[1]);
-        return DSD4_ERR_PARAM;
+        free(t); dse5400_image_free(&im[0]); dse5400_image_free(&im[1]);
+        return DSE5400_ERR_PARAM;
     }
     fprintf(report, "  grain from %d flat areas of %dx%d px\n", nt, GT, GT);
     static double nx[2][3][GT / 2 + 1], ny[2][3][GT / 2 + 1], sx[2][3][GT / 2 + 1], sy[2][3][GT / 2 + 1];
     for (int i = 0; i < 2; i++) grain_axes(&im[i], t, nt, np, i ? ms : 1, nx[i], ny[i], sx[i], sy[i]);
     free(t);
-    dsd4_image_free(&im[0]);
-    dsd4_image_free(&im[1]);
+    dse5400_image_free(&im[0]);
+    dse5400_image_free(&im[1]);
     /* ratio across / along of the grain's power (minus the sensor's), per
      * channel, smoothed; used where the grain stands well above the sensor
      * noise, held beyond */
@@ -712,8 +712,8 @@ int dsd4_research_grain(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
         fputc('\n', report);
         /* across = along x sqrt(ratio); beyond Nyquist the last ratio */
         for (int c = 0; c < 3; c++)
-            for (int b = 0; b < DSD4_MTF_BINS; b++) {
-                const double f = (double)b / (DSD4_MTF_BINS - 1);
+            for (int b = 0; b < DSE5400_MTF_BINS; b++) {
+                const double f = (double)b / (DSE5400_MTF_BINS - 1);
                 double kk = f * GT;
                 if (kk > GT / 2) kk = GT / 2;
                 const int k0 = (int)kk, k1 = k0 < GT / 2 ? k0 + 1 : k0;
@@ -722,7 +722,7 @@ int dsd4_research_grain(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
                 pr[i].mtf[0][c][b] = v > 1.05 ? 1.05 : v;
             }
         pr[i].measured[0] = 2; /* from grain */
-        dsd4i_mtf_stats(&pr[i], 0);
+        dse5400i_mtf_stats(&pr[i], 0);
         fprintf(report, "    across: MTF50 %.3f cycles/px = %.1f lp/mm, at Nyquist %.2f (along: MTF50 %.3f)\n",
                 pr[i].mtf50[0], pr[i].mtf50[0] * 3200 / 25.4, pr[i].nyquist[0], pr[i].mtf50[1]);
     }
@@ -733,28 +733,28 @@ int dsd4_research_grain(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
         if (a > 0 && b > 0) fprintf(report, " %.2f at %.3f", sqrt(a / b), (double)k / GT);
     }
     fputc('\n', report);
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* signal levels: exposure halved five times from the film's standard */
-int dsd4_research_noise(dsd4 *s, const dsd4_scan_params *sp, const char *outdir, dsd4_noise_profile *np,
-                        FILE *report, dsd4_progress_fn cb, void *ud)
+int dse5400_research_noise(dse5400 *s, const dse5400_scan_params *sp, const char *outdir, dse5400_noise_profile *np,
+                        FILE *report, dse5400_progress_fn cb, void *ud)
 {
     memset(np, 0, sizeof *np);
     rctx r = { s, *sp, report, outdir, cb, ud, -1, -1, -1, -1 };
     int e = prep(s, sp, &r);
     if (e) return e;
-    fprintf(report, "dsd4 research noise: sensor noise from 8 reads of each pixel\n");
+    fprintf(report, "dse5400 research noise: sensor noise from 8 reads of each pixel\n");
     enum { W = 1024, H = 256, S = 8, NX = 32 };
     double std[3];
-    dsd4_film_default_exposure(r.base.film, std);
-    double psx[DSD4_NPS_BINS] = { 0 }, psy[DSD4_NPS_BINS] = { 0 };
-    for (int lv = 0; lv < DSD4_NOISE_LEVELS; lv++) {
+    dse5400_film_default_exposure(r.base.film, std);
+    double psx[DSE5400_NPS_BINS] = { 0 }, psy[DSE5400_NPS_BINS] = { 0 };
+    for (int lv = 0; lv < DSE5400_NOISE_LEVELS; lv++) {
         const double f = pow(0.5, lv);
         for (int c = 0; c < 3; c++) r.base.exposure[c] = std[c] * f;
         float *var = malloc((size_t)W * H * 3 * sizeof *var), *dev = malloc((size_t)W * H * 3 * sizeof *dev);
-        if (!var || !dev) { free(var); free(dev); return DSD4_ERR_NOMEM; }
-        dsd4_image im;
+        if (!var || !dev) { free(var); free(dev); return DSE5400_ERR_NOMEM; }
+        dse5400_image im;
         s->dbg_dev = dev;
         e = strip(&r, (3120 - W) / 2, (4680 - H) / 2, W, H, r.base.focus, S, var, &im);
         s->dbg_dev = NULL;
@@ -781,31 +781,31 @@ int dsd4_research_noise(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
                 for (int x0 = 0; x0 + NX <= w; x0 += NX) {
                     for (int k = 0; k < NX; k++) { re[k] = dev[((size_t)y * w + x0 + k) * ch + c]; im_[k] = 0; }
                     sr_fft(re, im_, NX, 0);
-                    for (int k = 0; k < DSD4_NPS_BINS; k++) psx[k] += re[k] * re[k] + im_[k] * im_[k];
+                    for (int k = 0; k < DSE5400_NPS_BINS; k++) psx[k] += re[k] * re[k] + im_[k] * im_[k];
                 }
             for (int x = 0; x < w; x++)
                 for (int y0 = 0; y0 + NX <= h; y0 += NX) {
                     for (int k = 0; k < NX; k++) { re[k] = dev[((size_t)(y0 + k) * w + x) * ch + c]; im_[k] = 0; }
                     sr_fft(re, im_, NX, 0);
-                    for (int k = 0; k < DSD4_NPS_BINS; k++) psy[k] += re[k] * re[k] + im_[k] * im_[k];
+                    for (int k = 0; k < DSE5400_NPS_BINS; k++) psy[k] += re[k] * re[k] + im_[k] * im_[k];
                 }
         }
-        dsd4_image_free(&im);
+        dse5400_image_free(&im);
         free(var);
         free(dev);
     }
     /* relative: mean 1 over the non-zero frequencies */
     double mx = 0, my = 0;
-    for (int k = 1; k < DSD4_NPS_BINS; k++) { mx += psx[k]; my += psy[k]; }
-    for (int k = 0; k < DSD4_NPS_BINS; k++) {
-        np->shape_x[k] = mx > 0 ? psx[k] * (DSD4_NPS_BINS - 1) / mx : 1;
-        np->shape_y[k] = my > 0 ? psy[k] * (DSD4_NPS_BINS - 1) / my : 1;
+    for (int k = 1; k < DSE5400_NPS_BINS; k++) { mx += psx[k]; my += psy[k]; }
+    for (int k = 0; k < DSE5400_NPS_BINS; k++) {
+        np->shape_x[k] = mx > 0 ? psx[k] * (DSE5400_NPS_BINS - 1) / mx : 1;
+        np->shape_y[k] = my > 0 ? psy[k] * (DSE5400_NPS_BINS - 1) / my : 1;
     }
     fprintf(report, "  spectrum (1 = white): across %.2f %.2f %.2f at 1/8, 1/4, 1/2 cycles/px; along %.2f %.2f %.2f\n",
             np->shape_x[4], np->shape_x[8], np->shape_x[16], np->shape_y[4], np->shape_y[8], np->shape_y[16]);
-    np->levels = DSD4_NOISE_LEVELS;
+    np->levels = DSE5400_NOISE_LEVELS;
     np->valid = 1;
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* ---------------------------------------------------- noise profile file */
@@ -814,7 +814,7 @@ int dsd4_research_noise(dsd4 *s, const dsd4_scan_params *sp, const char *outdir,
  * measured levels: interpolated; beyond them (the scanner's shortest
  * exposure limits how dark calibration gets): extrapolated along that line
  * through the two outermost distinct levels, never below zero */
-double dsd4_noise_var(const dsd4_noise_profile *np, int c, double x)
+double dse5400_noise_var(const dse5400_noise_profile *np, int c, double x)
 {
     const int n = np->levels;
     if (!np->valid || n < 1) return 0;
@@ -837,11 +837,11 @@ double dsd4_noise_var(const dsd4_noise_profile *np, int c, double x)
     return v > 0 ? v : 0;
 }
 
-int dsd4_noise_write(const dsd4_noise_profile *np, const char *path)
+int dse5400_noise_write(const dse5400_noise_profile *np, const char *path)
 {
     FILE *f = fopen(path, "w");
-    if (!f) return DSD4_ERR_IO;
-    fprintf(f, "# dsd4 sensor noise: one read's variance at raw signal levels; spectrum 0..0.5 cycles/px\n");
+    if (!f) return DSE5400_ERR_IO;
+    fprintf(f, "# dse5400 sensor noise: one read's variance at raw signal levels; spectrum 0..0.5 cycles/px\n");
     fprintf(f, "levels=%d\n", np->levels);
     for (int c = 0; c < 3; c++) {
         fprintf(f, "mean_%c=", "rgb"[c]);
@@ -851,12 +851,12 @@ int dsd4_noise_write(const dsd4_noise_profile *np, const char *path)
         fputc('\n', f);
     }
     fprintf(f, "shape_x=");
-    for (int k = 0; k < DSD4_NPS_BINS; k++) fprintf(f, "%s%.4f", k ? " " : "", np->shape_x[k]);
+    for (int k = 0; k < DSE5400_NPS_BINS; k++) fprintf(f, "%s%.4f", k ? " " : "", np->shape_x[k]);
     fprintf(f, "\nshape_y=");
-    for (int k = 0; k < DSD4_NPS_BINS; k++) fprintf(f, "%s%.4f", k ? " " : "", np->shape_y[k]);
+    for (int k = 0; k < DSE5400_NPS_BINS; k++) fprintf(f, "%s%.4f", k ? " " : "", np->shape_y[k]);
     fputc('\n', f);
     int ok = !ferror(f);
-    return fclose(f) == 0 && ok ? DSD4_OK : DSD4_ERR_IO;
+    return fclose(f) == 0 && ok ? DSE5400_OK : DSE5400_ERR_IO;
 }
 
 static int read_list(const char *s, double *v, int n)
@@ -871,7 +871,7 @@ static int read_list(const char *s, double *v, int n)
     return k;
 }
 
-static int noise_parse(FILE *f, dsd4_noise_profile *np)
+static int noise_parse(FILE *f, dse5400_noise_profile *np)
 {
     memset(np, 0, sizeof *np);
     char line[2048];
@@ -881,35 +881,35 @@ static int noise_parse(FILE *f, dsd4_noise_profile *np)
         if (!v || line[0] == '#') continue;
         *v++ = 0;
         if (!strcmp(line, "levels")) np->levels = atoi(v);
-        else if (!strcmp(line, "shape_x")) got |= (read_list(v, np->shape_x, DSD4_NPS_BINS) == DSD4_NPS_BINS) << 6;
-        else if (!strcmp(line, "shape_y")) got |= (read_list(v, np->shape_y, DSD4_NPS_BINS) == DSD4_NPS_BINS) << 7;
+        else if (!strcmp(line, "shape_x")) got |= (read_list(v, np->shape_x, DSE5400_NPS_BINS) == DSE5400_NPS_BINS) << 6;
+        else if (!strcmp(line, "shape_y")) got |= (read_list(v, np->shape_y, DSE5400_NPS_BINS) == DSE5400_NPS_BINS) << 7;
         else
             for (int c = 0; c < 3; c++) {
                 char key[8];
                 snprintf(key, sizeof key, "mean_%c", "rgb"[c]);
-                if (!strcmp(line, key)) got |= (read_list(v, np->mean[c], DSD4_NOISE_LEVELS) > 0) << c;
+                if (!strcmp(line, key)) got |= (read_list(v, np->mean[c], DSE5400_NOISE_LEVELS) > 0) << c;
                 snprintf(key, sizeof key, "var_%c", "rgb"[c]);
-                if (!strcmp(line, key)) got |= (read_list(v, np->var[c], DSD4_NOISE_LEVELS) > 0) << (3 + c);
+                if (!strcmp(line, key)) got |= (read_list(v, np->var[c], DSE5400_NOISE_LEVELS) > 0) << (3 + c);
             }
     }
-    np->valid = got == 0xff && np->levels > 0 && np->levels <= DSD4_NOISE_LEVELS;
-    return np->valid ? DSD4_OK : DSD4_ERR_PARAM;
+    np->valid = got == 0xff && np->levels > 0 && np->levels <= DSE5400_NOISE_LEVELS;
+    return np->valid ? DSE5400_OK : DSE5400_ERR_PARAM;
 }
 
-int dsd4_noise_read(const char *path, dsd4_noise_profile *np)
+int dse5400_noise_read(const char *path, dse5400_noise_profile *np)
 {
     memset(np, 0, sizeof *np);
     FILE *f = fopen(path, "r");
-    if (!f) return DSD4_ERR_IO;
+    if (!f) return DSE5400_ERR_IO;
     int r = noise_parse(f, np);
     fclose(f);
     return r;
 }
 
-int dsd4_noise_default(dsd4_noise_profile *np)
+int dse5400_noise_default(dse5400_noise_profile *np)
 {
-    FILE *f = fmemopen((void *)dsd4i_default_noise, strlen(dsd4i_default_noise), "r");
-    if (!f) return DSD4_ERR_NOMEM;
+    FILE *f = fmemopen((void *)dse5400i_default_noise, strlen(dse5400i_default_noise), "r");
+    if (!f) return DSE5400_ERR_NOMEM;
     int r = noise_parse(f, np);
     fclose(f);
     return r;

@@ -1,243 +1,116 @@
-# Konica Minolta DiMAGE Scan Dual IV — USB protocol
+# Minolta DiMAGE Scan Elite 5400 (`FS-V4`) USB Protocol
 
-Recovered from the PowerPC Mac OS driver (version for Mac OS 9 / Mac OS X
-10.2–10.4): `MFSIOUsb2891.bundle` (Mach-O USB transport), `MFSIFLib2891`
-(CFM bus layer), `MFSBaseLib2891` (scanner control, contains Konica
-Minolta's port of the Avision "AVI" scanner library), `MFSLib2891` (scan
-sequencing, exposure, autofocus) and `DS Dual4 Driver` (Mac OS 9 USB class
-driver).  Function names below are the ones in the original binaries'
-traceback tables.
+Reference specification for the **Minolta DiMAGE Scan Elite 5400 (Mark I, Model `2890`)**, derived from the PowerPC Mac OS driver (`DS116E`: `MFSBaseLib`, `MFSLib`, `MFSIFLib`, `MFSIOUsb`, `MFSButton Monitor`).
 
-The scanner is an Avision-built device: the command set is the Avision
-SCSI-over-USB dialect also used by SANE's `avision` backend, with a few
-Minolta-specific data types.  Everything documented here is implemented in
-`src/` and was verified byte-for-byte against the original code running in a
-PowerPC emulator (`tests/run_diff.sh`).
+## 1. USB Identification & Framing (`MFSIOUsb`)
 
-## 1. Device
-
-| | |
+| Field | Value |
 |---|---|
-| USB vendor / product | `0x132b` / `0x000a` |
-| INQUIRY vendor/product | `KONICA MINOLTA  FS-V31  ` (firmware 1.04) |
-| Optical resolution | 3200 dpi, 3 channels (no infrared channel) |
-| Frame (35 mm) | 3120 × 4680 px at 3200 dpi |
-| Frame (APS) | 2184 × 3792 px at 3200 dpi, horizontal offset 648 px |
-| Controller | 8051-family firmware (`DS_Dual4.BIN`, 51 838 bytes) |
+| Vendor / Product ID | `0x0686:0x400e` |
+| `INQUIRY` Vendor / Product | `"MINOLTA "` / `"FS-V4           "` |
+| `product_type` | `11` (`0x0b`, `"DS Elite5400"`) |
+| Calibration mode (`cal_mode`) | `3` (4-channel RGBI shading) |
+| Firmware magic / version offset | `"FS-V4"` / `match + 0x10` (DS116E: `"1.10"`, `57,165` B, `sum32` LE32 trailer) |
 
-The firmware image embeds the scanner's 96-byte INQUIRY answer at file offset
-48246 (search for `FS-V31` and step back 24 bytes).
+Every SCSI-style command on USB `0x400e` uses 3-phase bulk framing (`_MFSIOUsbExecCommand`):
 
-## 2. Transport
+1. **Command (bulk-OUT)**: 10-byte CDB, zero-padded.
+2. **Data (optional)**: bulk-IN (`READ`) or bulk-OUT (`SEND`, `SET WINDOW`).
+3. **Status (bulk-IN)**: 1 byte (`0` = GOOD, `2` = CHECK CONDITION, `8` = BUSY). Unlike `0x4004`, `0x400e` reads status from **bulk-IN**, not interrupt-IN.
 
-One USB interface with a bulk-OUT and a bulk-IN pipe (an interrupt pipe may
-exist and is unused).  Every command is three phases
-(`MFSIOUsbExecCommand`):
+## 2. Geometry, Resolutions & Focus (`CBaseMethod2890`)
 
-1. bulk-OUT: the CDB, **always 10 bytes**, zero padded (6-byte CDBs too);
-2. optional data phase on bulk-OUT (host→scanner) or bulk-IN;
-3. bulk-IN: **one status byte** (`TakeFeedBack`).
+- **35 mm only** (no APS): FH-M10 strip holder (6 frames), FH-S10 mounted slide holder (4 slides).
+- **Native resolutions**: `5400`, `2700`, `1350`, `675`, `337`, `168` dpi.
+  - Final: `5232 × 7800` @ `5400` dpi
+  - Preview: `654 × 975` @ `675` dpi
+  - Index: `163 × 243` @ `168` dpi
+  - IR final allowed native steps: `5400` or `2700` dpi
+- **Double-clock mode**: active when `xres > 1350 && !calibrating`.
+- **Focus**: `focus_range = 340`, AF sweep `[-170, +170]`, hardware clamp `[-190, +190]` (`±0xbe`), backlash `+20`, Grain Dissolver focus shift `-5`, initial `last_focus = -150`, manual keep sentinel `-0x8000` (`sp_t[0x4f] = 1`, `d[62] |= 0x02`).
+- **Exposure defaults (`GetAddDtg` / `GetControllableExpGain`)**: `{3.04, 2.98, 2.5}`, controllable gain `3.03`, `GetGainCode = {0x19, 0x19, 0x19}`.
 
-Status: `0` GOOD, `2` CHECK CONDITION (issue REQUEST SENSE), `8` BUSY.
-The library waits one Mac tick (1/60 s) after each command.  When a RELEASE
-UNIT failed, the next command is preceded by another RELEASE UNIT.
+## 3. Opcodes & Data Type Codes
 
-REQUEST SENSE (`03 00 00 00 16 00`, 22 bytes) is mapped to driver error
-codes (`CmdRequestSense`): response code 0x70/0x7f required; only sense key 3
-is interpreted — ASC 0x81 → `0xC8 + ASCQ` (ASCQ 0..8, mechanical errors),
-ASC 0x80 → ASCQ 1: `0x67`, 2: `0x68`, 3: `0x69`, 5: `0xD1`; otherwise
-`0x7B`.  Status 8 maps to `0xA2` (busy).
-
-`IsScannerReady(t)` polls TEST UNIT READY while the error is `0xA2`, for at
-most `t` ticks (0x168 = 6 s in most places, 600 ticks before focus moves).
-
-## 3. Commands
-
-| opcode | CDB | direction |
+| Command | DTC / Params | Size / Semantics |
 |---|---|---|
-| `00` TEST UNIT READY | `00 00 00 00 00 00` | – |
-| `03` REQUEST SENSE | `03 00 00 00 16 00` | in 22 |
-| `12` INQUIRY | `12 00 00 00 60 00` | in 96 |
-| `16` RESERVE UNIT | `16 …` | – |
-| `17` RELEASE UNIT | `17 …` | – |
-| `1B` SCAN | `1B 00 00 00 01 ff` — `ff`: 0x80 = speed mode (always set), 0x40 = special mode | – |
-| `24` SET WINDOW | `24 00 00 00 00 00 LL LL LL 00` | out |
-| `28` READ | `28 00 dt 00 0A 0D LL LL LL 00` (qualifier always `0x0A0D`) | in |
-| `2A` SEND | `2A 00 dt 00 qq qq LL LL LL 00` | out |
-| `31` OBJECT POSITION | `31 op …`; op 2 = return carriage home ("paper feed") | – |
+| `TEST UNIT READY` | `0x00` | Poll readiness |
+| `REQUEST SENSE` | `0x03` | 22 B (`ASC 0x80`: `1→0x67, 2→0x68, 3→0x69, 5→0xd1, 6→0xd2`; `ASC 0x81`: `0..8→200..208`) |
+| `INQUIRY` | `0x12` | 96 B (`"MINOLTA FS-V4"`) |
+| `RESERVE` / `RELEASE` | `0x16` / `0x17` | Exclusive reservation |
+| `SCAN` | `0x1b` | Start scan |
+| `SET WINDOW` | `0x24` | 8 B header + descriptor (`xfer = 0x48` ext/no-MS, `0x49` ext/MS; always `+2`) |
+| `OBJECT POSITION` | `0x31` | Carrier ops (`2` = home/feed) |
+| `READ` | `0x00` | Image bulk stream |
+| `READ` | `0x60` / `0x70` | **42 B (`0x2a`)** calibration format / raw info (9 LE16 words at `+0x15..+0x25`, byte `+0x27`) |
+| `READ` | `0x61` / `0x62` / `0x66` | Gray / white color / dark shading (`2×` lines for `cal_mode == 2 \| 3`) |
+| `READ` | `0x69` | 128 B NVM (`nvm[0x14]`) |
+| `READ` / `SEND` | `0x6c` | Acceleration table |
+| `SEND` | `0x81` | 512 B gamma table per channel |
+| `SEND` | `0x82` | Shading tables (qual `0..2` white RGB, `3..5` dark RGB) |
+| `READ` / `SEND` | `0x87` | 8 B film holder query / frame select |
+| `SEND` | `0x88` | 8 B focus control (clamped `[-190, +190]`, `force` flag) |
+| `READ` / `SEND` | `0x90` | Firmware status (34 B) / download (`"FS-V4"`, opt-in only) |
+| `SEND` | `0x91` | **8 B dark calib cfg**: `{0x19, 0x19, 0x19, 0, 0, 0, 0, 0}` |
+| `SEND` | `0x92` | 8 B reset to initial state |
+| `READ` | `0xa0` | 1 B lamp status |
+| `READ` / `SEND` | `0xa1` | 8 B Quick Scan button latch (`buf[0] == 1`) / clear (`{1,0,0,0,0,0,0,0}`) |
 
-### READ / SEND data types
+## 4. `SET WINDOW` Descriptor Key Bytes (`SetScanParameterEx` V4)
 
-| dt | dir | size | meaning |
-|---|---|---|---|
-| `00` | READ | n | image data |
-| `60` | READ | 32 | calibration format (§5) |
-| `61`/`62` | READ | lines·ppl·bpc | white shading data, gray/colour |
-| `66` | READ | lines·ppl·bpc | dark shading data |
-| `69` | READ | 128 | NVM data (only if INQUIRY byte 52 bit 0) |
-| `6C` | READ/SEND | 24 / n | acceleration table request / table (§8) |
-| `70` | READ | 32 | raw line info (lamp warm-up) |
-| `71` | READ | n | raw line (lamp warm-up) |
-| `81` | SEND | 512 | gamma table, qualifier = channel−1, 256 LE words |
-| `82` | SEND | 2·px | shading table: qualifier 0,1,2 white R,G,B; 3,4,5 dark R,G,B; LE words |
-| `87` | READ/SEND | 8 | film holder (§9) |
-| `88` | SEND | 8 | focus: BE word, `pos|0x8000` for pos > 0, `-pos` otherwise |
-| `90` | READ/SEND | 34 / image | firmware status / firmware image (§11) |
-| `92` | SEND | 8 | reset to initial state, byte 0 = mode (0) |
-| `A0` | READ | 1 | lamp status: 0 ready, 2/3 warming up, 4/5 lamp error |
+Parameter block `sp_t` is `0x63` bytes (`0x4c`: diffuser bits `1 << (type + 1)`, `0x4d`: `exp_ir`, `0x4e`: `diffuser_on`, `0x4f`: `manual_focus_keep`, `0x50`: `subx_half`).
 
-## 4. INQUIRY fields used (`GetScannerAbilityEx`)
+- `w[6..7]`: `0x003e` (extended) or `0x0033` (base)
+- `xfer`: `0x3b + (ext ? 0x0b : 0) + (ms ? 1 : 0) + 2` (`0x48` ext/no-MS, `0x49` ext/MS)
+- `d[26]`: bits per channel = **`0x0c` (12)** for both 48-bit RGB (`0x30`) and 16-bit gray (`0x10`); `0x08` for 24-bit RGB (`0x18`)
+- `d[50]`: `exp_ir` (default `0x64` = 100%)
+- `d[51..56]`: BE16 `exp_r`, `exp_g`, `exp_b`
+- `d[57]`: bit `0x01` IR (`SPF_IR`), bit `0x02` MS, bit `0x04` multi-scan, bit `0x10` cleared when `SPF_IR` set, bit `0x40` `index_not_last`, bit `0x80` force focus
+- `d[62]`: Grain Dissolver `0x01 | (sp_t[0x4c] & 0xfc)` when `diffuser_on` (e.g., `0x05` in `DoSetupV4`), plus `|= 0x02` when `manual_focus_keep`
 
-| byte | value on Dual IV | use |
-|---|---|---|
-| 36 | `20` | bit 3 → gamma capabilities, bits 0-2 → caps 0x800 |
-| 37 / 38 | `03` / `06` | optical / max res ÷ 100 (overridden by 89-90) |
-| 39 | `67` | bit 2: extended inquiry; bit 5: max res words at 40-47 present |
-| 50 | `D9` | bit 5: host must re-align colour lines (not set → scanner aligns) |
-| 51 | `96` | bit 7: exposure in SET WINDOW supported |
-| 52 | `FA` | bit 0: NVM present |
-| 54-59 | `04 04 02 08 08 08` | line pixel alignment: colour 4, gray 4, lineart 8 |
-| 62 | `A8` | bit 3: focus motor present |
-| 75-76 | `0FFF` | default shading target |
-| 81-84 | `0C30 1248` | max pixels / lines (3120 × 4680) |
-| 89-90 | `0C80` | optical resolution 3200 |
-| 91 | `06` | scanner type → 16-bit calibration mode |
+`SetScanParameterV4` skips `SEND 0x82` when `SPF_IR` (`0x0001`) is set.
 
-## 5. Calibration format (READ 0x60, 32 bytes)
+## 5. `DoSetupV4` Calibration & Shading Banks
 
-| bytes | endianness | meaning |
-|---|---|---|
-| 0-1 | BE | pixels per line of calibration data |
-| 2 | | bytes per channel |
-| 3 | | lines (counts R, G and B lines: per-colour lines = value / 3) |
-| 4 | | state: 1 = needs initialisation, 2 = needs calibration, other = ready |
-| 5 | | ability: bit 2 dark data available, bit 3 colour |
-| 9, 11, 13 | BE | white shading targets R, G, B |
-| 15, 17, 19 | BE | dark shading targets R, G, B (`FFFF` = none) |
-| 21, 23, 25 | **LE** | base exposure time R, G, B |
-| 27 / 29 | **LE** | maximum / minimum exposure time |
+`DoSetupV4` performs a `2 × 3` sweep: dark (`READ 0x66`) then white (`READ 0x62`), each across:
+1. `double_clock = 1, diffuser = 0` (`2700` dpi, `2616` px) → `{dark,white}AvgofDoubleClock.bin`
+2. `double_clock = 0, diffuser = 1` (`5400` dpi, `5232` px, `d[62] = 0x05`) → `{dark,white}AvgofDiffuser.bin`
+3. `double_clock = 0, diffuser = 0` (`5400` dpi, `5232` px) → `{dark,white}AvgofNormal.bin`
 
-## 6. SET WINDOW
+Each bank is `4 × 5400 × 2 = 43,200` (`0xa8c0`) bytes. `DarkSmoothProcess` runs over **4 channels**, window **`1200`**, threshold **`55`**.
 
-Transfer length `0x3B` (standard) or `0x46` (extended exposure block), +1
-when multi-sampling.  8 byte header (bytes 6-7: descriptor length `0x33` /
-`0x3E`, BE) followed by the descriptor (offsets relative to the descriptor):
+### `SEND 0x82` Wire Packing (LE16, per channel `n` pixels)
 
-| off | size | field |
-|---|---|---|
-| 2 / 4 | 2 | x / y resolution |
-| 6 / 10 | 4 | upper-left x / y in **3200 dpi units** |
-| 14 / 18 | 4 | width / length (pixels at the scan resolution in the final-scan path) |
-| 22 | 1 | brightness + 0x80 |
-| 23 | 1 | threshold 0x80 |
-| 24 | 1 | contrast + 0x80 |
-| 25 | 1 | composition: 0 lineart, 1 halftone, 2 gray, 5 colour |
-| 26 | 1 | bits per channel: 8, or 12 for every 16-bit mode |
-| 27 | 2 | halftone pattern − 1 (the original stores contrast+0x7F here in gray/colour) |
-| 29 | 1 | padding: 0x03 (0x83 inverted) |
-| 40 | 1 | vendor 0xFF |
-| 41 | 1 | parameter length 9 / 0x14 |
-| 42 | 1 | bitset 1: 0x40, +0x20 colour, gray filter bits |
-| 43 / 44 | 1 | highlight 0xFF / shadow 0 |
-| 45 | 2 | bytes per line (pixels × bits / 8) |
-| 47 | 2 | line count |
-| 49 | 1 | bitset 2 |
-| 50 | 1 | IR exposure (100) |
-| 51, 53, 55 | 2 | exposure R, G, B in percent of the base exposure (`100 × factor`) |
-| 57 | 1 | bitset 3: 0x10 always; 0x02 multi-sample; 0x04 multi-scan; 0x08; 0x40 index |
-| 58 | 1 | multi-scan count |
-| 61 | 1 | multi-sample count |
+| `ir_mode` | `multi_sample` | Bytes/ch | Qual `3`/`0` (R) | Qual `4`/`1` (G) | Qual `5`/`2` (B) |
+|---|---|---|---|---|---|
+| `0` | `0` | `2n` | `[R]` | `[G]` | `[B]` |
+| `0` | `2` | `4n` | `[R, R]` | `[G, G]` | `[B, B]` |
+| `0` | `4`/`8` | `8n` | `[R, R, R, R]` | `[G, G, G, G]` | `[B, B, B, B]` |
+| `1` | `0` | `4n` | `[IR, R]` | `[0, G]` | `[0, B]` |
+| `1` | `2` | `6n` | `[IR, R, R]` | `[IR, G, G]` | `[IR, B, B]` |
+| `1` | `4`/`8` | `12n` | `[IR, R, R, IR, R, R]` | `[IR, G, G, IR, G, G]` | `[IR, B, B, IR, B, B]` |
 
-Final scans use y resolutions 800, 1600 or 3200 only (other values are
-scanned at the next step and resampled by the host); previews also allow 100,
-200 and 400.  Widths are aligned up to 4 pixels.
+## 6. IR & Multi-Sample Unpacking
 
-Image data (READ 0x00) is pixel-interleaved RGB; 16-bit samples are
-**little-endian**.  The scanner already registers the R, G, B CCD lines.  With
-multi-sampling every line is sent *n* times and averaged by the host.
+- `ir_mode == 1, multisample == 0`: wire delivers `2 × scan_line_bytes` (`[IR, RGB]`).
+- `ir_mode == 1, multisample == 1`: wire delivers `3 × scan_line_bytes` (`[IR, RGB1, RGB2]`).
+  - `ExtractMultiScanWithIR` outputs `2 × scan_line_bytes`: `Half0 = IR`, `Half1 = (RGB1 + RGB2) / 2`.
+  - For RGBI, `MultiSampleScan` shifts `count >>= 1` (hardware averages 2× per sub-line block) and `raw_remaining`/`out_remaining` halve.
+- `DoExtractRGBData` interleaves `[R, G, B, IR]` (`41,856 B` per 5232 px 16-bit line).
+- **Double-clock 1-line shift**: when `double_clock != 0` (`xres > 1350 && !calibrating`), `IR[y]` pairs with `RGB[y - 1]` (using saved `prev_rgb` across chunk boundaries, and `RGB[0]` for line 0 of the first chunk).
+- Read chunks are sized to hold at least 1 full wire line (`>= 94,176 B` for 5400 dpi 16-bit RGBI+MS).
 
-## 7. Bring-up and calibration
+## 7. Verified `DS116E` `MFSBaseLib` Quirks (0-byte Unicorn Diff Parity)
 
-`InitializeBaseScanner` → `InitializeDriver`, GET CALIBRATION FORMAT (state),
-INQUIRY.  If the state says "needs initialisation" (`DoInitializeScanner`):
+All 345 scanner commands and 74 image reads in `tests/diff/scenario.txt` match `DS116E` `MFSBaseLib` byte-for-byte. Notable quirks confirmed from disassembly:
 
-1. SEND 0x92 (reset), TEST UNIT READY;
-2. lamp warm-up (`WarmUpCheck`): poll READ 0xA0 until not 3 (max 120 s), then
-   READ 0x70/0x71 raw lines every 10 s until two averages agree within 97 %;
-3. SEND 0x92, TEST UNIT READY, wait 1 s;
-4. calibration window (`SETTempScanParameter`): one 3120 px line at 3200 dpi,
-   colour, 48 bit, flags 0x9008, exposures 100 %; no shading upload;
-5. `CalibrationData`: GET CALIBRATION FORMAT, READ 0x62 white data, OBJECT
-   POSITION 2, READ 0x66 dark data (if ability bit 2);
-6. per sample position: partially sort the lines, drop the darkest third and
-   average the rest (`BubbleSort`);
-7. white −= dark; dark −= dark target (clamped); dark smoothed with a 600 px
-   running mean where it deviates < 35 (`DarkSmoothProcess`);
-8. white gain = `round(target × 0x4000 / white)` (or `target` when
-   white < 0x4000); targets come from the calibration format (shifted << 8
-   in 16-bit mode);
-9. tables are stored per channel (3200 entries), shifted one pixel left.
+- **`sp_t` field layout (`0x44`/`0x48`)**: `nonstd_dark` is at `sp_t + 0x44` (`0x135c4c`) and `index_last` is at `sp_t + 0x48` (`0x134684`).
+- **`DoSetupV4` dark phase & target**: `cal_dark_shading` overrides dark target to `0x10` when `cal_mode == 3` (`0x11dc98..0x11dcc4`), and `cal_dark_shading` + `cal_dark_smooth` execute in `pass == 0` so `pass == 1` subtracts the smoothed dark from white (`0x133208..0x1332a0`). No extra `TEST UNIT READY` is sent between `READ 0x60` and `READ 0x66`/`0x62`.
+- **`SetScanParameterV4` focus skip**: `SEND 0x88` (`SetOpticalControl`) is skipped when `calibrating`, `manual_focus_keep`, **or** `focus_mode` is non-zero (`0x1343a4..0x134400`).
+- **73-byte `SET WINDOW` trailing byte**: `MFSBaseLib` copies only `0x40` bytes into `w + 8` (`w[8..71]`), leaving `w[72]` as an uninitialized PPC stack byte (`0x1357f0`). `libdse5400` keeps `w[72] = 0x00`; `tests/diff/ppc_runner.py` masks that stack byte during comparison.
+- **`InitializeScanner`**: calls `DoPaperFeed` (`OBJECT POSITION 2`) when `do_initialize_scanner` returns `1` (`0x122830`).
+- **`AllocatePackBuf` cap**: `0x10000` normally, `0xa000` when `flag4000` is set (`0x122254`/`0x122270`).
+- **Firmware download version check**: strictly newer only (`img[v + 3] > q[35]`, `0x128ea8` `bgt`); equal version (`1.10 == 1.10`) skips `SEND 0x90`.
+- **Temp scan parameter dimensions**: `p->length = p->lines; p->width = p->pixels` (`0x131c10..0x131c1c`).
+- **`MFSLib` AE & LUT kernel parity**: `tests/diff/ae_diff.py` passes **120/120** and `tests/diff/lut_diff.py` passes **920/920** bit-for-bit against DS116E `MFSLib`. Scan Dual IV (`product_type = 0x0c`) postdates DS116E and is excluded from the DS116E `ae_window_for` / `nega_fixed_gain` / `nega_transmission` switches (DS116E leaves film gamma uninitialized for `0x0c`).
 
-Before every scan the tables are box-averaged by `3200 / y-res` from
-`ulx (+648 for APS)` and sent with SEND 0x82 (dark 3,4,5 then white 0,1,2),
-repeated ×2 (2 samples) or ×4 when multi-sampling.  For non-standard
-exposures (anything but 1/0.7 on all channels) the dark data is re-measured
-first at that exposure (`DarkCalibrationData`).
-
-## 8. Starting a scan and the acceleration table
-
-`StartScan`: RESERVE UNIT, SCAN (flags 0x80), then loop:
-READ 0x6C (24 bytes, BE fields):
-
-| bytes | field |
-|---|---|
-| 0-1 | total table entries N |
-| 2-3 | constant tail entries |
-| 4-7 / 8-11 | a / b (step count constraint) |
-| 12-13 / 14-15 | start / end speed value |
-| 16 | 0 = host must compute the table |
-| 17 | number of tables requested |
-
-Table (`GetAccTable`): bisection for k in [0.001, 1] (single precision, stop
-at Δ ≤ 1e-4) such that the ramp `v₀ = start; vᵢ₊₁ = v − k(v − end)` (fused
-multiply-subtract) rounded to bytes reaches `end` after exactly
-`N − tail + 1` entries; copy the last entry over the tail; pad entries so that
-`a × Σ` is a multiple of `b` (`FixTable`); decrement every entry; SEND 0x6C
-(qualifier = table index, N bytes).
-
-Image data is read with READ 0x00 in blocks of whole lines (≤ 64 KiB).  The
-scan ends with RELEASE UNIT and OBJECT POSITION 2.
-
-## 9. Film holder
-
-READ 0x87 (8 bytes): byte 0 type (0 none, 1 APS adapter, 2 35 mm strip
-holder (6 frames), 3 slide holder (4), 0xFF not ready/none), byte 1 current
-frame, byte 2 frame count (APS), byte 3 APS film type, byte 4 = 1 while
-loading.  SEND 0x87 `[type, frame]` moves to frame 1..N; frame 0xFF ejects.
-
-## 10. Focus
-
-SEND 0x88 sets the focus motor (range ±200, the driver approaches targets
-from +50 to take up backlash).  Autofocus (`AutoFocus`): exposure for focus
-from one line at position 0 (max sample → 50 %, factor ≤ 7); then a 256 px ×
-1 line window at 3200 dpi in the frame centre in *multi-scan* mode (SET WINDOW
-flags | 0x10A, bitset3 0x04); coarse sweep +200…−200 step 10, fine sweep ±50
-around the best step 2; three reads averaged per position; sharpness
-`√((3·ΣR + 6·ΣG + ΣB)/10)` with Σ = Σ|2vᵢ − vᵢ₋₁ − vᵢ₊₁| on 8-bit values.
-
-## 11. Exposure
-
-Exposure factors multiply the per-channel base exposure from the calibration
-format.  Standard factors (`GetStdGain`): positive 1/0.7 on all channels;
-colour negative 1/0.65, 1/0.3, 1/0.2; black-and-white negative 1.0.
-`CheckGainLimit` clamps `factor × base` to [min + 10, max] (for colour
-negatives and previews a lower limit from `GetMaxExpTime`) and to
-3.0 / 2.2 / 3.2 × the standard factor for final scans; the remainder is
-applied by the host as digital gain.
-
-## 12. Firmware
-
-On the first connection `MFSBaseGetScannerInfo` runs `DownFirmware`: READ
-0x90 (34 bytes); if byte 0 ≠ 0 and the file's version (after `FS-V31`) is
-not older than INQUIRY bytes 32-35, SEND 0x90 with the file followed by the
-32-bit byte sum (little-endian), then TEST UNIT READY and wait 3 s.

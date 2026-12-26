@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test (Linux)
+        run: |
+          make clean && make && make test
+      - name: Ensure no proprietary firmware binaries tracked
+        run: |
+          ! git ls-files | grep -iE '\.(bin|hqx|sit|dmg|pkg)$|(^|/)\.DS_Store$|MLTF3200'
+
+  macos-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Universal macOS 14+ build and test
+        run: |
+          make clean && make && make test
+      - name: Build unsigned .pkg
+        run: |
+          make pkg
+      - name: Upload .pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dse5400-macos-universal-pkg
+          path: build/dse5400-*.pkg
+          if-no-files-found: error

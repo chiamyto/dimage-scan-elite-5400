@@ -1,6 +1,7 @@
 MIT License
 
-Copyright (c) 2026 vikramrojo
+Copyright (c) 2026 vikramrojo (upstream dimage-scan-dual-iv)
+Copyright (c) 2026 chiamyto (dimage-scan-elite-5400 port)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -21,9 +22,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ---------------------------------------------------------------------------
-Third-party material
+Third-party material (NOT covered by the MIT License above)
 
-The image-processing code in src/minolta_ae.c and src/minolta_lut.c is a
-translation of routines in Konica Minolta's DiMAGE Scan software (MFSLib2891).
-The colour profiles in profiles/ are Konica Minolta's files, redistributed
-unmodified (see profiles/NOTICE).  Neither is covered by the licence above.
+1. The image-processing code in src/minolta_ae.c and src/minolta_lut.c is
+   derived from routines in Konica Minolta's DiMAGE Scan software (MFSLib).
+2. The colour profiles in profiles/ (MLTF5400.icc, MLTF5400p.icc,
+   MLTF5400n.icc) are Copyright 2003 Minolta Co.,Ltd., redistributed
+   unmodified from DS116E solely for accurate colour tagging (see
+   profiles/NOTICE).
