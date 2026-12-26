@@ -1,18 +1,15 @@
 /*
- * Port of the "AVI" scanner library linked into MFSBaseLib2891.
+ * Port of the "AVI" scanner library linked into DS116E MFSBaseLib
+ * (Minolta DiMAGE Scan Elite 5400, Model 2890, FS-V4, product_type = 11).
  *
- * Every function here corresponds to a function of the same name in the
- * original PowerPC code (InitializeDriver, GetScannerAbilityEx,
- * SetScanParameter, SetScanParameterEx, SendAsicShaddingData, StartScan,
- * ReadScan, GetUnpackData, ...).  The arithmetic is reproduced exactly,
- * including the original's integer truncation and single precision float
- * math, so that the bytes sent to the scanner match the original driver.
- *
- * Code paths that the Dual IV never takes (line packing [aa78 & 0x10],
- * infrared [aa94], the scanner-type-5 timing model, X scaling of non multiple
- * of 4 widths) are rejected explicitly instead of being ported.
+ * Every function here corresponds to its PowerPC counterpart in DS116E
+ * MFSBaseLib (InitializeDriver, GetScannerAbilityEx, DoSetupV4,
+ * SetScanParameterV4, SetScanParameterEx, SendAsicShaddingData,
+ * DarkCalibrationV4, StartScan, ReadScan, GetUnpackData,
+ * ExtractMultiScanWithIR, DoExtractRGBData, CorrectIRShd, ReadPushButton,
+ * InternalDownLoadFirmware).
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -20,10 +17,9 @@
 #include <sys/stat.h>
 #include <time.h>
 
-unsigned av_now_ticks(void);
 #define ticks_now av_now_ticks
 
-/* FUN_10009b00: double -> unsigned conversion used throughout */
+/* double -> unsigned conversion matching PowerPC helper */
 static uint32_t d2u(double d)
 {
     if (!(d > 0)) return 0;
@@ -34,7 +30,7 @@ static uint32_t d2u(double d)
 /* ------------------------------------------------------------------ setup */
 
 /* InitializeDriver */
-int avl_initialize_driver(dsd4 *s)
+int avl_initialize_driver(dse5400 *s)
 {
     s->ae_override[0] = s->ae_override[1] = s->ae_override[2] = 0.0;
     s->busy = 0;
@@ -42,17 +38,26 @@ int avl_initialize_driver(dsd4 *s)
     s->state = 0;
     s->speed_mode = 1;
     s->ir_mode = 0;
+    s->cal_mode = 3; /* CBaseMethod2890 / FS-V4: 4-channel RGBI shading */
     s->load_cache = 1;
     s->xsub = 1;
-    s->ulx3200 = 0;
-    for (int i = 0; i < 3; i++) s->white_target[i] = 64000;
+    s->ulx5400 = 0;
+    s->double_clock = 0;
+    s->first_line_pending = 0;
+    s->dark_phase = 0;
+    s->dark_only = 0;
+    for (int i = 0; i < 4; i++) s->white_target[i] = 64000;
+    s->gain_code[0] = 0x19; /* CBaseMethod2890::GetGainCode [0x11c630] */
+    s->gain_code[1] = 0x19;
+    s->gain_code[2] = 0x19;
     s->base_unit = 300;
-    s->last_focus = -150; /* [a202] initial value 0xff6a */
+    s->last_focus = -150; /* initial value 0xff6a */
+    s->ir_crosstalk_k = 0.0;
     return 1;
 }
 
-/* GetScannerAbilityEx: parse the 96 byte INQUIRY answer. */
-int avl_get_scanner_ability(dsd4 *s)
+/* GetScannerAbilityEx [0x126f54..0x12791c]: parse the 96-byte INQUIRY answer. */
+int avl_get_scanner_ability(dse5400 *s)
 {
     if (!s->first_init && !av_is_ready(s, 0x168)) return 0;
     uint8_t q[96] = { 0 };
@@ -62,7 +67,7 @@ int avl_get_scanner_ability(dsd4 *s)
     ability_t a;
     memset(&a, 0, sizeof a);
     a.flags2 = 0xfa716bff;
-    const int ext = (q[39] & 4) != 0; /* extended (0x1e byte) inquiry */
+    const int ext = (q[39] & 4) != 0;
     if (ext) {
         if (q[50] & 0x10) s->caps |= 0x002;
         if (q[51] & 0x04) s->caps |= 0x001;
@@ -80,6 +85,8 @@ int avl_get_scanner_ability(dsd4 *s)
     s->scanner_type = q[91];
     if (s->scanner_type == 3) { s->cal_mode = 1; s->ir_mode = 0; }
     else if (s->scanner_type == 6) s->cal_mode = 3;
+    /* product_type == 0x0b (DS Elite5400 / FS-V4) forces cal_mode = 3 [0x1271b8] */
+    s->cal_mode = 3;
     a.f62 = 0xe0;
     a.flags = 0x10000;
     if (!(q[39] & 0x80)) a.flags |= 0x1 | 0x4;
@@ -140,61 +147,70 @@ int avl_get_scanner_ability(dsd4 *s)
     }
     a.max_pixels = be16(q + 81);
     a.max_lines = be16(q + 83);
-    s->ab = a;
-    s->ability_valid = 1;
-    dsd4_logf(s, 2, "ability: optical %u dpi, caps 0x%x, flags 0x%x, f64 0x%x, align %u/%u/%u, type %d",
-              a.optical, s->caps, a.flags, a.f64, a.align_lineart, a.align_gray, a.align_color, s->scanner_type);
     if (s->caps & 0x80) {
         uint8_t nvm[0x80];
-        if (av_read(s, DT_NVM, sizeof nvm, nvm))
-            dsd4_logf(s, 2, "NVM word 0x14 = %u", be16(nvm + 0x14));
+        if (av_read(s, DT_NVM, sizeof nvm, nvm)) {
+            uint16_t w = be16(nvm + 0x14);
+            dse5400_logf(s, 2, "NVM word 0x14 = %u", w);
+            /* [0x127894..0x127908]: if mapped value != 2, clear 0x00200000 */
+            int mapped = (w == 0) ? 0 : (w == 1) ? 1 : (w == 2) ? 2 : 0;
+            if (mapped != 2) a.flags &= ~0x00200000u;
+        }
     }
+    s->ab = a;
+    s->ability_valid = 1;
+    dse5400_logf(s, 2, "ability: optical %u dpi, caps 0x%x, flags 0x%x, f64 0x%x, align %u/%u/%u, type %d, cal_mode %d",
+                 a.optical, s->caps, a.flags, a.f64, a.align_lineart, a.align_gray, a.align_color,
+                 s->scanner_type, s->cal_mode);
     return 1;
 }
 
-/* GetCalibrationFormat: READ 0x60, 32 bytes.  Bytes 9..20 are big-endian,
- * bytes 21..30 little-endian (byte swapped by the original on PowerPC). */
-int avl_get_calibration_format(dsd4 *s, uint8_t fmt[32])
+/* ReadCaliFormat [0x133ef0..0x133fec]: READ 0x60, 42 bytes (0x2a) on FS-V4. */
+int avl_get_calibration_format(dse5400 *s, uint8_t fmt[CAL_FMT_LEN])
 {
     if (!av_is_ready(s, 0x168)) return 0;
-    memset(fmt, 0, 32);
-    if (!av_read(s, DT_CALIB_FORMAT, 32, fmt)) return 0;
-    dsd4_logf(s, 2, "calibration format: %u px, %u B/ch, %u lines, flags %02x, ability %02x, "
-              "white %u/%u/%u dark %u/%u/%u exp %u/%u/%u max %u min %u",
-              be16(fmt), fmt[2], fmt[3], fmt[4], fmt[5], be16(fmt + 9), be16(fmt + 11), be16(fmt + 13),
-              be16(fmt + 15), be16(fmt + 17), be16(fmt + 19), le16(fmt + 21), le16(fmt + 23),
-              le16(fmt + 25), le16(fmt + 27), le16(fmt + 29));
+    memset(fmt, 0, CAL_FMT_LEN);
+    if (!av_read(s, DT_CALIB_FORMAT, CAL_FMT_LEN, fmt)) return 0;
+    memcpy(s->cal_fmt_raw, fmt, CAL_FMT_LEN);
+    dse5400_logf(s, 2, "calibration format (42 B): %u px, %u B/ch, %u lines, flags %02x, ability %02x, "
+                 "white %u/%u/%u dark %u/%u/%u exp %u/%u/%u max %u min %u extra %u/%u/%u/%u",
+                 be16(fmt), fmt[2], fmt[3], fmt[4], fmt[5],
+                 be16(fmt + 9), be16(fmt + 11), be16(fmt + 13),
+                 be16(fmt + 15), be16(fmt + 17), be16(fmt + 19),
+                 le16(fmt + 21), le16(fmt + 23), le16(fmt + 25),
+                 le16(fmt + 27), le16(fmt + 29),
+                 le16(fmt + 0x21), le16(fmt + 0x23), le16(fmt + 0x25), fmt[0x27]);
     return 1;
 }
 
 /* ResetToInitialState: SEND 0x92 */
-int avl_reset_to_initial_state(dsd4 *s, uint8_t mode)
+int avl_reset_to_initial_state(dse5400 *s, uint8_t mode)
 {
     uint8_t b[8] = { mode > 3 ? 3 : mode };
     return av_send(s, DT_RESET, 0, 8, b);
 }
 
-/* ----------------------------------------------------- shading table cache
- * The original keeps the final dark/white tables in "darkAvg.bin" and
- * "whiteAvg.bin" (0x4b00 bytes each) in its preferences folder and reloads
- * them when the scanner reports it is already calibrated. */
+/* ----------------------------------------------------- multi-bank shading cache
+ * DS116E MFSBaseLib [0x241b18] persists six 0xa8c0-byte (4 x 5400 x 2) banks:
+ *   darkAvgofNormal.bin, darkAvgofDoubleClock.bin, darkAvgofDiffuser.bin,
+ *   whiteAvgofNormal.bin, whiteAvgofDoubleClock.bin, whiteAvgofDiffuser.bin */
 static void cache_path(char *out, size_t n, const char *name)
 {
-    dsd4_support_path(name, out, n);
+    dse5400_support_path(name, out, n);
 }
 
 static int no_cache(void)
 {
-    const char *e = getenv("DSD4_NO_CACHE");
+    const char *e = getenv("DSE5400_NO_CACHE");
     return e && *e && strcmp(e, "0");
 }
 
-static void save_raw(dsd4 *s, const char *name, const void *data, size_t n)
+static void save_raw(dse5400 *s, const char *name, const void *data, size_t n)
 {
     char dir[1024], path[1024];
     if (no_cache()) return;
     cache_path(dir, sizeof dir, "");
-    for (char *q = dir + 1; *q; q++) /* mkdir -p */
+    for (char *q = dir + 1; *q; q++)
         if (*q == '/') { *q = 0; mkdir(dir, 0755); *q = '/'; }
     mkdir(dir, 0755);
     cache_path(path, sizeof path, name);
@@ -202,7 +218,7 @@ static void save_raw(dsd4 *s, const char *name, const void *data, size_t n)
     if (!f) return;
     fwrite(data, 1, n, f);
     fclose(f);
-    dsd4_logf(s, 3, "saved %s", path);
+    dse5400_logf(s, 3, "saved %s (%zu B)", path, n);
 }
 
 static int read_raw(const char *name, void *data, size_t n)
@@ -217,8 +233,8 @@ static int read_raw(const char *name, void *data, size_t n)
     return r == n;
 }
 
-/* CheckScannerState */
-int avl_check_scanner_state(dsd4 *s, int what, uint8_t *state)
+/* CheckScannerStatus [0x138260..0x138618] */
+int avl_check_scanner_state(dse5400 *s, int what, uint8_t *state)
 {
     if (what == 1) {
         if (*state >= 4) return 0;
@@ -226,15 +242,24 @@ int avl_check_scanner_state(dsd4 *s, int what, uint8_t *state)
         return 1;
     }
     if (what != 2) return 0;
-    uint8_t fmt[32];
+    uint8_t fmt[CAL_FMT_LEN];
     if (!avl_get_calibration_format(s, fmt)) return 0;
-    if (fmt[4] == 2) *state = 3;
-    else if (fmt[4] == 1) { *state = 0; s->load_cache = 0; }
-    else *state = 2;
+    switch (fmt[4]) {
+    case 1: *state = 0; s->load_cache = 0; break;
+    case 2: *state = 3; break;
+    case 3: *state = 2; break;
+    case 4: *state = 4; break;
+    default: *state = 2; break;
+    }
     s->state = *state;
     if (s->load_cache) {
-        if (!read_raw("darkAvg.bin", s->dark, sizeof s->dark) ||
-            !read_raw("whiteAvg.bin", s->white, sizeof s->white)) {
+        int ok = read_raw("darkAvgofNormal.bin", s->dark, sizeof s->dark) &&
+                 read_raw("darkAvgofDoubleClock.bin", s->dark_dblclk, sizeof s->dark_dblclk) &&
+                 read_raw("darkAvgofDiffuser.bin", s->dark_diffuser, sizeof s->dark_diffuser) &&
+                 read_raw("whiteAvgofNormal.bin", s->white, sizeof s->white) &&
+                 read_raw("whiteAvgofDoubleClock.bin", s->white_dblclk, sizeof s->white_dblclk) &&
+                 read_raw("whiteAvgofDiffuser.bin", s->white_diffuser, sizeof s->white_diffuser);
+        if (!ok) {
             *state = 3;
             return 1;
         }
@@ -244,30 +269,31 @@ int avl_check_scanner_state(dsd4 *s, int what, uint8_t *state)
         s->white_target[1] = (uint16_t)(be16(fmt + 11) << 8);
         s->white_target[2] = (uint16_t)(be16(fmt + 13) << 8);
         s->white_target[3] = (uint16_t)(be16(fmt + 9) << 8);
-        dsd4_logf(s, 2, "loaded cached shading tables");
+        dse5400_logf(s, 2, "loaded all 6 cached FS-V4 shading banks");
     }
     return 1;
 }
 
 /* FindScanner */
-int avl_find_scanner(dsd4 *s)
+int avl_find_scanner(dse5400 *s)
 {
-    uint8_t fmt[32];
+    uint8_t fmt[CAL_FMT_LEN];
     if (!avl_get_calibration_format(s, fmt)) return 0;
     s->white_target[0] = be16(fmt + 9);
     s->white_target[1] = be16(fmt + 11);
     s->white_target[2] = be16(fmt + 13);
+    s->white_target[3] = be16(fmt + 9);
     return 1;
 }
 
 /* ---------------------------------------------------------------- warm up */
 
-/* MyGetRawDataInfo: returns the average of channel 0 of one raw line. */
-static int get_raw_data_info(dsd4 *s, uint16_t *avg0)
+/* MyGetRawDataInfo [0x122ac4]: READ 0x70 is 42 bytes (ReadCaliFormat) on FS-V4. */
+static int get_raw_data_info(dse5400 *s, uint16_t *avg0)
 {
-    uint8_t light = 0, info[0x20];
+    uint8_t light = 0, info[CAL_FMT_LEN];
     if (!av_read(s, DT_LIGHT_STATUS, 1, &light)) return 0;
-    if (!av_read(s, DT_RAW_INFO, 0x20, info)) return 0;
+    if (!av_read(s, DT_RAW_INFO, sizeof info, info)) return 0;
     uint32_t pixels = be16(info), channels = info[2], lines = info[3];
     if (info[5] & 8) { pixels *= 3; lines /= 3; }
     uint32_t size = lines * pixels * channels;
@@ -283,7 +309,7 @@ static int get_raw_data_info(dsd4 *s, uint16_t *avg0)
 }
 
 /* GetLightStatus */
-static int get_light_status(dsd4 *s, uint8_t *st)
+static int get_light_status(dse5400 *s, uint8_t *st)
 {
     if (!av_read(s, DT_LIGHT_STATUS, 1, st)) return 0;
     if (*st < 4) {
@@ -295,13 +321,13 @@ static int get_light_status(dsd4 *s, uint8_t *st)
     return 1;
 }
 
-/* WarmUpCheck: wait (max 120 s) until the lamp is no longer warming up, then
- * until two raw readings taken 10 s apart agree within 97 %. */
-static int warm_up_check(dsd4 *s, dsd4_progress_fn cb, void *ud)
+/* WarmUpCheck with cancellation check (Audit Fix #11). */
+static int warm_up_check(dse5400 *s, dse5400_progress_fn cb, void *ud)
 {
     unsigned t0 = ticks_now();
     uint8_t st = 0;
     do {
+        if (dse5400i_should_cancel(s)) { s->last_error = AVE_CANCELLED; return 0; }
         if (!get_light_status(s, &st)) return 0;
         if (ticks_now() - t0 > 0x1c20) return 0;
         if (st == 3) {
@@ -313,6 +339,7 @@ static int warm_up_check(dsd4 *s, dsd4_progress_fn cb, void *ud)
     if (!get_raw_data_info(s, &prev)) return 0;
     for (;;) {
         for (unsigned w = ticks_now(); ticks_now() - w < 0x259;) {
+            if (dse5400i_should_cancel(s)) { s->last_error = AVE_CANCELLED; return 0; }
             if (cb) cb(ud, "stabilizing lamp", (ticks_now() - t0) / (double)0x1c21);
             av_delay_ticks(30);
         }
@@ -321,152 +348,394 @@ static int warm_up_check(dsd4 *s, dsd4_progress_fn cb, void *ud)
         if (cur == 0 || prev == 0) ratio = 1;
         else if (cur < prev) ratio = cur * 100u / prev;
         else ratio = prev * 100u / cur;
-        dsd4_logf(s, 2, "lamp stability %u -> %u (%u%%)", prev, cur, ratio);
+        dse5400_logf(s, 2, "lamp stability %u -> %u (%u%%)", prev, cur, ratio);
         if (ratio > 0x61) return 1;
         prev = cur;
         if (ticks_now() - t0 >= 0x1c21) return 1;
     }
 }
 
+/* ------------------------------------------- IR & multi-sample line helpers */
+
+/* ExtractMultiScanWithIR [0x1268e0]:
+ * Input : 3 * r29 bytes (nl lines x [IR, RGB pass 1, RGB pass 2] of slb B each)
+ * Output: 2 * r29 bytes (nl lines x [IR, avg(RGB1, RGB2)] of slb B each)
+ * Samples are already in host byte order (le16-swapped for 16-bit). */
+static void extract_multi_scan_with_ir(const dse5400 *s, const uint8_t *raw3, uint8_t *out2,
+                                       uint32_t r29, uint16_t slb)
+{
+    if (!slb) return;
+    const uint32_t nl = r29 / slb;
+    if (s->is16) {
+        const uint32_t half_words = slb / 2u;
+        for (uint32_t y = 0; y < nl; y++) {
+            const uint16_t *ir_in   = (const uint16_t *)(raw3 + (size_t)y * 3u * slb);
+            const uint16_t *rgb1_in = (const uint16_t *)(raw3 + (size_t)y * 3u * slb + slb);
+            const uint16_t *rgb2_in = (const uint16_t *)(raw3 + (size_t)y * 3u * slb + 2u * slb);
+            uint16_t *ir_out  = (uint16_t *)(out2 + (size_t)y * 2u * slb);
+            uint16_t *rgb_out = (uint16_t *)(out2 + (size_t)y * 2u * slb + slb);
+            memcpy(ir_out, ir_in, (size_t)half_words * 2u);
+            for (uint32_t k = 0; k < half_words; k++)
+                rgb_out[k] = (uint16_t)(((uint32_t)rgb1_in[k] + (uint32_t)rgb2_in[k]) >> 1);
+        }
+    } else {
+        for (uint32_t y = 0; y < nl; y++) {
+            const uint8_t *ir_in   = raw3 + (size_t)y * 3u * slb;
+            const uint8_t *rgb1_in = raw3 + (size_t)y * 3u * slb + slb;
+            const uint8_t *rgb2_in = raw3 + (size_t)y * 3u * slb + 2u * slb;
+            uint8_t *ir_out  = out2 + (size_t)y * 2u * slb;
+            uint8_t *rgb_out = out2 + (size_t)y * 2u * slb + slb;
+            memcpy(ir_out, ir_in, slb);
+            for (uint32_t k = 0; k < slb; k++)
+                rgb_out[k] = (uint8_t)(((unsigned)rgb1_in[k] + (unsigned)rgb2_in[k]) >> 1);
+        }
+    }
+}
+
+/* DoExtractRGBData [0x11e190..0x11e540]:
+ * Input : nl lines x [Half 0: IR, Half 1: RGB (or gray)] of slb bytes each.
+ * Output: nl lines x [R, G, B, IR] (4/3 * slb) when ch == 3,
+ *         or [G, IR] (2 * slb) when ch == 1.
+ * Applies 1-line RGB delay when s->double_clock != 0 (xres > 1350 && !cal). */
+static void do_extract_rgb_data(dse5400 *s, const uint8_t *in2, uint8_t *out,
+                                uint32_t nl, uint16_t slb, unsigned ch, uint8_t *prev_rgb)
+{
+    if (!nl || !slb) return;
+    const uint32_t bpc = s->is16 ? 2u : 1u;
+    const uint32_t samples = slb / bpc;
+    const uint32_t out_lb = (ch == 3) ? ((slb / 3u) * 4u) : (slb * 2u);
+
+    for (uint32_t y = 0; y < nl; y++) {
+        const uint8_t *ir_line  = in2 + (size_t)y * 2u * slb;
+        const uint8_t *rgb_line;
+        if (!s->double_clock) {
+            rgb_line = in2 + (size_t)y * 2u * slb + slb;
+        } else if (y == 0) {
+            if (s->first_line_pending) {
+                rgb_line = in2 + slb;
+                s->first_line_pending = 0;
+            } else if (prev_rgb) {
+                rgb_line = prev_rgb;
+            } else {
+                rgb_line = in2 + slb;
+            }
+        } else {
+            rgb_line = in2 + (size_t)(y - 1u) * 2u * slb + slb;
+        }
+        uint8_t *dst = out + (size_t)y * out_lb;
+        if (s->is16) {
+            const uint16_t *rgbw = (const uint16_t *)rgb_line;
+            const uint16_t *irw  = (const uint16_t *)ir_line;
+            uint16_t *dw = (uint16_t *)dst;
+            uint32_t di = 0, iri = 0;
+            if (ch == 3) {
+                for (uint32_t k = 1; k <= samples; k++) {
+                    dw[di++] = rgbw[k - 1];
+                    if (k % 3u == 0) {
+                        dw[di++] = irw[iri];
+                        iri += 3u;
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < samples; k++) {
+                    dw[di++] = rgbw[k];
+                    dw[di++] = irw[k];
+                }
+            }
+        } else {
+            uint32_t di = 0, iri = 0;
+            if (ch == 3) {
+                for (uint32_t k = 1; k <= samples; k++) {
+                    dst[di++] = rgb_line[k - 1];
+                    if (k % 3u == 0) {
+                        dst[di++] = ir_line[iri];
+                        iri += 3u;
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < samples; k++) {
+                    dst[di++] = rgb_line[k];
+                    dst[di++] = ir_line[k];
+                }
+            }
+        }
+    }
+    if (prev_rgb)
+        memcpy(prev_rgb, in2 + (size_t)(nl - 1u) * 2u * slb + slb, slb);
+}
+
+/* CBaseMethod2890::CorrectIRShd [0x11c304..0x11c54c]:
+ * Per pixel (4 x u16): dark-subtracts ch 0..3 (clamping >= 0), removes R leakage
+ * from IR via clamp((IR - k*R) * (60928 - shd_ir) / 16384, 0, 65535), and scales
+ * R,G,B by white shading / 16384.0 when white shading is loaded. */
+void avl_correct_ir_shd(dse5400 *s, uint16_t *rgbi, uint32_t pixels, uint32_t start, uint32_t sub,
+                        int use_diffuser, int use_dblclk, int use_nonstd_dark)
+{
+    if (!s || !rgbi || !pixels || !s->have_shading) return;
+    if (!sub) sub = 1;
+    const uint16_t (*dtab)[SHD_W] = use_nonstd_dark ? s->dark_nonstd
+                                  : use_diffuser    ? s->dark_diffuser
+                                  : use_dblclk      ? s->dark_dblclk
+                                                    : s->dark;
+    const uint16_t (*wtab)[SHD_W] = use_diffuser    ? s->white_diffuser
+                                  : use_dblclk      ? s->white_dblclk
+                                                    : s->white;
+    const double k = s->ir_crosstalk_k;
+    for (uint32_t x = 0; x < pixels; x++) {
+        uint32_t d[4] = { 0, 0, 0, 0 }, w[4] = { 0, 0, 0, 0 };
+        uint32_t idx = start + x * sub;
+        if (idx + sub > SHD_W) idx = SHD_W > sub ? SHD_W - sub : 0;
+        for (uint32_t j = 0; j < sub; j++)
+            for (int c = 0; c < 4; c++) {
+                d[c] += dtab[c][idx + j];
+                w[c] += wtab[c][idx + j];
+            }
+        uint16_t *p = rgbi + (size_t)x * 4u;
+        for (int c = 0; c < 4; c++) {
+            uint16_t dk = (uint16_t)(d[c] / sub);
+            p[c] = p[c] > dk ? (uint16_t)(p[c] - dk) : 0;
+        }
+        double ir_scale = ((double)(w[3] / sub)) / 16384.0;
+        if (ir_scale <= 0.0) ir_scale = 1.0;
+        double ir_v = ((double)p[3] - k * (double)p[0]) * ir_scale;
+        if (ir_v < 0.0) ir_v = 0.0;
+        if (ir_v > 65535.0) ir_v = 65535.0;
+        p[3] = (uint16_t)ir_v;
+        for (int c = 0; c < 3; c++) {
+            double sc = ((double)(w[c] / sub)) / 16384.0;
+            if (sc > 0.0) {
+                double v = (double)p[c] * sc;
+                if (v > 65535.0) v = 65535.0;
+                p[c] = (uint16_t)v;
+            }
+        }
+    }
+}
+
 /* -------------------------------------------------------------- calibration */
 
-/* SETTempScanParameter: one full width line at optical resolution. */
-void avl_temp_scan_parameter(dsd4 *s, sp_t *p)
+/* SETTempScanParameter / SETDoubleClockScanParameter [0x131bd4 / 0x131d44] */
+void avl_temp_scan_parameter(dse5400 *s, sp_t *p, int diffuser, int dblclk)
 {
     memset(p, 0, sizeof *p);
-    p->xres = p->yres = s->ab.optical;
+    if (dblclk) {
+        p->xres = p->yres = 0x0a8c; /* 2700 dpi */
+        p->pixels = 0x0a38;         /* 2616 px */
+        p->index_not_last = 1;
+    } else {
+        p->xres = p->yres = s->ab.optical ? s->ab.optical : DSE5400_OPTICAL_DPI; /* 5400 dpi */
+        p->pixels = DSE5400_MAX_PIXELS; /* 5232 px (0x1470) */
+        p->index_not_last = 0;
+    }
     p->lines = 1;
-    p->pixels = 0xc30;
     p->ulx = p->uly = 0;
     p->length = (uint16_t)((p->xres + p->lines * 300u - 1) / p->xres);
-    p->width = (uint16_t)((p->yres + p->pixels * 300u - 1) / p->yres);
+    p->width  = (uint16_t)((p->yres + p->pixels * 300u - 1) / p->yres);
     if (!p->length) p->length = 1;
     p->mode = 4;
     p->b0d = 0;
-    p->bits = s->cal_mode == 3 ? 0x30 : 0x18;
+    p->bits = (s->cal_mode == 3 || s->cal_mode == 2) ? 0x30 : 0x18;
     p->b0f = 5;
     p->highlight = 0xff;
     p->shadow = 0;
-    p->flags = 0x9008 | (s->cal_mode == 2 ? SPF_IR : 0);
+    p->flags = 0x9008 | ((s->cal_mode == 2 || s->cal_mode == 3) ? SPF_IR : 0);
     p->focus = 0;
     p->exp_r = p->exp_g = p->exp_b = 100;
     p->exp_ir = 100;
+    if (diffuser && !dblclk) {
+        p->diffuser_on = 1;
+        p->diffuser_bits = 0x04; /* d[62] = 0x05 in DoSetupV4 diffuser pass */
+    }
 }
 
-/* ReadCaliData / ReadDarkCaliData */
-static uint8_t *read_cali_data(dsd4 *s, uint8_t fmt[32], uint32_t *count, uint8_t dtc)
+/* ReadCaliData / ReadDarkCaliData [0x1326f0..0x132860]:
+ * When cal_mode == 2 || 3, reads 2 * lines * ppl * bpc bytes and runs
+ * DoExtractRGBData to produce 4-channel [R, G, B, IR] calibration samples. */
+static uint8_t *read_cali_data(dse5400 *s, uint8_t fmt[CAL_FMT_LEN], uint32_t *count, uint8_t dtc)
 {
-    uint32_t ppl = be16(fmt);
-    uint32_t size = (uint32_t)fmt[3] * ppl * fmt[2];
-    if (s->image_mode == 4 || (fmt[5] & 8)) ppl *= 3;
-    fmt[3] = fmt[3] / 3;
-    *count = ppl;
-    if (s->cal_mode == 2) { s->last_error = AVE_PARAM; return NULL; } /* IR layout: not on Dual IV */
-    uint8_t *p = malloc(size ? size : 1);
-    if (!p) { s->last_error = AVE_NOMEM; return NULL; }
-    if (!av_read(s, dtc, size, p)) { free(p); return NULL; }
-    return p;
-}
+    uint32_t ppl_base = be16(fmt);
+    uint32_t lines_in = fmt[3];
+    uint32_t bpc = fmt[2];
+    uint32_t size = lines_in * ppl_base * bpc;
+    int is_color_cal = (s->image_mode == 4 || (fmt[5] & 8));
+    uint32_t ppl = is_color_cal ? ppl_base * 3u : ppl_base;
+    fmt[3] = (uint8_t)(fmt[3] / 3);
+    int is4 = (s->cal_mode == 2 || s->cal_mode == 3);
+    *count = is4 ? (is_color_cal ? ppl_base * 4u : ppl_base * 2u) : ppl;
 
-/* CalibrationData: white (and optional dark) shading. */
-static int build_and_send_shading_table(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t *dark, uint16_t *white)
-{
-    const unsigned ch = s->cal_mode == 2 ? 4 : 3;
-    uint32_t ability = be32(fmt + 4);
-    if (ability & 0x40000) cal_dark_shading(s, fmt, count, dark);
-    cal_dark_smooth(dark, count);
-    cal_white_shading(s, fmt, count, white);
-    if (s->cal_mode == 3) {
-        if (ability & 0x40000) {
-            unsigned c = 0;
-            for (uint32_t i = 0; i < count; i++) {
-                if (i / ch < SHD_W) s->dark_raw[c][i / ch] = dark[i];
-                if (++c == ch) c = 0;
-            }
-        }
-        unsigned c = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            if (i / ch < SHD_W) s->white_raw[c][i / ch] = white[i];
-            if (++c == ch) c = 0;
+    if (!is4) {
+        uint8_t *p = malloc(size ? size : 1);
+        if (!p) { s->last_error = AVE_NOMEM; return NULL; }
+        if (!av_read(s, dtc, size, p)) { free(p); return NULL; }
+        return p;
+    }
+
+    uint32_t wire_size = size * 2u;
+    uint8_t *wire = malloc(wire_size ? wire_size : 1);
+    uint32_t out_size = is_color_cal ? (size / 3u) * 4u : size * 2u;
+    uint8_t *out = malloc(out_size ? out_size : 1);
+    if (!wire || !out) {
+        free(wire); free(out);
+        s->last_error = AVE_NOMEM;
+        return NULL;
+    }
+    if (!av_read(s, dtc, wire_size, wire)) {
+        free(wire); free(out);
+        return NULL;
+    }
+    /* Convert LE16 -> host order before DoExtractRGBData, then back to LE16
+     * for cal_average (which expects LE16 input). */
+    int saved_is16 = s->is16;
+    int saved_dc = s->double_clock;
+    s->is16 = (bpc == 2);
+    s->double_clock = 0;
+    if (s->is16) {
+        uint16_t *w = (uint16_t *)wire;
+        for (uint32_t i = 0; i < wire_size / 2u; i++) w[i] = le16(wire + i * 2u);
+    }
+    unsigned ch = is_color_cal ? 3u : 1u;
+    uint16_t slb = (uint16_t)(ppl * bpc);
+    uint32_t nl = slb ? (size / slb) : 0;
+    do_extract_rgb_data(s, wire, out, nl, slb, ch, NULL);
+    if (s->is16) {
+        for (uint32_t i = 0; i < out_size / 2u; i++) {
+            uint16_t v = ((uint16_t *)out)[i];
+            put_le16(out + i * 2u, v);
         }
     }
-    /* final tables are shifted one pixel to the left, last pixel repeated */
-    uint32_t n = count / 3;
+    s->is16 = saved_is16;
+    s->double_clock = saved_dc;
+    free(wire);
+    return out;
+}
+
+static void shift_into_bank(uint16_t dst[SHD_CH][SHD_W], const uint16_t *src, uint32_t count, unsigned ch)
+{
+    memset(dst, 0, SHD_BANK_BYTES);
+    uint32_t n = count / ch;
     if (n > SHD_W) n = SHD_W;
-    for (unsigned c = 0; c < 3; c++)
-        for (uint32_t i = 0; i < n; i++) {
-            uint32_t src = (i == n - 1) ? n - 1 : i + 1;
-            s->dark[c][i] = s->dark_raw[c][src];
-            s->white[c][i] = s->white_raw[c][src];
-        }
-    s->have_shading = 1;
-    save_raw(s, "darkAvg.bin", s->dark, sizeof s->dark);
-    save_raw(s, "whiteAvg.bin", s->white, sizeof s->white);
-    return 1;
-}
-
-static int calibration_data(dsd4 *s)
-{
-    uint8_t fmt[32];
-    if (!avl_get_calibration_format(s, fmt)) return 0;
-    uint8_t dtc = (s->image_mode == 4 || (be32(fmt + 4) & 0x80000)) ? DT_CALIB_COLOR : DT_CALIB_GRAY;
-    if (!av_is_ready(s, 0x168)) return 0;
-    uint32_t count = 0, dcount = 0;
-    uint8_t *raw = read_cali_data(s, fmt, &count, dtc);
-    if (!raw) return 0;
-    uint16_t *white = cal_average(fmt, count, raw);
-    free(raw);
-    if (!white) { s->last_error = AVE_NOMEM; return 0; }
-    fmt[3] = (uint8_t)(fmt[3] * 3);
-    s->cal_count = count;
-    if (!avl_paper_feed(s) || !av_is_ready(s, 0x168)) { free(white); return 0; }
-    uint16_t *dark = NULL;
-    if (be32(fmt + 4) & 0x40000) {
-        if (!av_is_ready(s, 0x168)) { free(white); return 0; }
-        uint8_t *draw = read_cali_data(s, fmt, &dcount, DT_CALIB_DARK);
-        if (!draw) { free(white); return 0; }
-        dark = cal_average(fmt, count, draw);
-        free(draw);
-        if (!dark) { free(white); s->last_error = AVE_NOMEM; return 0; }
-        fmt[3] = (uint8_t)(fmt[3] * 3);
-        for (uint32_t i = 0; i < count; i++) white[i] = (uint16_t)(white[i] - dark[i]);
-    } else {
-        dark = calloc(count ? count : 1, sizeof *dark);
+    if (!n) return;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t si = (i == n - 1) ? n - 1 : i + 1;
+        for (unsigned c = 0; c < ch && c < SHD_CH; c++)
+            dst[c][i] = src[(size_t)si * ch + c];
     }
-    s->load_cache = 0;
-    int ok = build_and_send_shading_table(s, fmt, count, dark, white);
-    free(dark);
-    free(white);
-    return ok;
 }
 
 /* DoFSV1Calibration: program the calibration window. */
-static int do_fsv1_calibration(dsd4 *s, int16_t focus)
+static int do_fsv1_calibration(dse5400 *s, int16_t focus, int diffuser, int dblclk)
 {
     sp_t p;
-    s->ab.optical = 0xc80; /* [ab1c] forced to 3200 */
-    avl_temp_scan_parameter(s, &p);
+    s->ab.optical = DSE5400_OPTICAL_DPI;
+    avl_temp_scan_parameter(s, &p, diffuser, dblclk);
     p.focus = focus;
     if (!av_test_unit_ready(s)) return 0;
-    avl_set_scan_parameter(s, &p);
+    if (!avl_set_scan_parameter(s, &p)) return 0;
     return av_test_unit_ready(s);
 }
 
-/* DoCalibration */
-int avl_do_calibration(dsd4 *s)
+/* DoSetupV4 [0x131720..0x131a48]:
+ * Nested 2 x 3 multi-pass calibration matrix:
+ *   pass 0 (dark_phase=1, READ 0x66): i=0 dblclk, i=1 diffuser, i=2 normal
+ *   pass 1 (dark_phase=0, READ 0x62): i=0 dblclk, i=1 diffuser, i=2 normal
+ * Saves all six 0xa8c0-byte shading cache files. */
+int avl_do_setup_v4(dse5400 *s, dse5400_progress_fn cb, void *ud)
 {
+    static const struct { int diffuser; int dblclk; const char *dname; const char *wname; } modes[3] = {
+        { 0, 1, "darkAvgofDoubleClock.bin", "whiteAvgofDoubleClock.bin" },
+        { 1, 0, "darkAvgofDiffuser.bin",    "whiteAvgofDiffuser.bin"    },
+        { 0, 0, "darkAvgofNormal.bin",      "whiteAvgofNormal.bin"      },
+    };
+    uint16_t *tmp_dark[3] = { NULL, NULL, NULL };
+    uint32_t tmp_count[3] = { 0, 0, 0 };
+    int ok = 1;
+    const unsigned ch = (s->cal_mode == 2 || s->cal_mode == 3) ? 4u : 3u;
+    const int n_passes = s->dark_only ? 1 : 2;
+
     s->calibrating = 1;
     s->init_calibration = 1;
-    if (!do_fsv1_calibration(s, 0)) return 0;
-    int ok = calibration_data(s);
+
+    for (int pass = 0; pass < n_passes && ok; pass++) {
+        s->dark_phase = (pass == 0);
+        for (int i = 0; i < 3 && ok; i++) {
+            if (dse5400i_should_cancel(s)) { s->last_error = AVE_CANCELLED; ok = 0; break; }
+            if (cb) {
+                char msg[64];
+                snprintf(msg, sizeof msg, "calibrating %s (%d/3)",
+                         pass == 0 ? "dark" : "white", i + 1);
+                cb(ud, msg, (pass * 3 + i) / (double)(n_passes * 3));
+            }
+            s->first_line_pending = 1;
+            if (!do_fsv1_calibration(s, 0, modes[i].diffuser, modes[i].dblclk)) { ok = 0; break; }
+            if (pass == 1 && i == 2) s->calibrating = 0; /* matches MFSBaseLib 0x1318ec */
+
+            uint8_t fmt[CAL_FMT_LEN];
+            if (!avl_get_calibration_format(s, fmt) || !av_is_ready(s, 0x168)) { ok = 0; break; }
+            uint32_t count = 0;
+            uint8_t dtc = (pass == 0) ? DT_CALIB_DARK
+                        : ((s->image_mode == 4 || (be32(fmt + 4) & 0x80000)) ? DT_CALIB_COLOR : DT_CALIB_GRAY);
+            uint8_t *raw = read_cali_data(s, fmt, &count, dtc);
+            if (!raw) { ok = 0; break; }
+            uint16_t *avg = cal_average(fmt, count, raw);
+            free(raw);
+            if (!avg) { s->last_error = AVE_NOMEM; ok = 0; break; }
+            fmt[3] = (uint8_t)(fmt[3] * 3);
+            s->cal_count = count;
+
+            if (pass == 0) {
+                tmp_dark[i] = avg;
+                tmp_count[i] = count;
+            } else {
+                uint16_t *dark = tmp_dark[i];
+                uint32_t dcnt = tmp_count[i] < count ? tmp_count[i] : count;
+                if (dark) {
+                    for (uint32_t k = 0; k < dcnt; k++)
+                        avg[k] = (uint16_t)(avg[k] - dark[k]);
+                } else {
+                    dark = calloc(count ? count : 1, sizeof *dark);
+                    tmp_dark[i] = dark;
+                }
+                if (!dark) { free(avg); s->last_error = AVE_NOMEM; ok = 0; break; }
+                uint32_t ability = be32(fmt + 4);
+                if (ability & 0x40000) cal_dark_shading(s, fmt, count, dark);
+                cal_dark_smooth(dark, count, ch);
+                cal_white_shading(s, fmt, count, avg);
+
+                uint16_t (*dbank)[SHD_W] = (i == 0) ? s->dark_dblclk : (i == 1) ? s->dark_diffuser : s->dark;
+                uint16_t (*wbank)[SHD_W] = (i == 0) ? s->white_dblclk : (i == 1) ? s->white_diffuser : s->white;
+                shift_into_bank(dbank, dark, count, ch);
+                shift_into_bank(wbank, avg, count, ch);
+                if (i == 2) {
+                    shift_into_bank(s->dark_raw, dark, count, ch);
+                    shift_into_bank(s->white_raw, avg, count, ch);
+                }
+                save_raw(s, modes[i].dname, dbank, SHD_BANK_BYTES);
+                save_raw(s, modes[i].wname, wbank, SHD_BANK_BYTES);
+                free(avg);
+            }
+        }
+    }
+
+    for (int i = 0; i < 3; i++) free(tmp_dark[i]);
     s->calibrating = 0;
     s->init_calibration = 0;
-    dsd4_logf(s, 1, "calibration %s", ok ? "done" : "failed");
+    s->dark_phase = 0;
+    if (ok && !s->dark_only) {
+        s->load_cache = 0;
+        s->have_shading = 1;
+    }
+    dse5400_logf(s, 1, "DoSetupV4 calibration %s", ok ? "done" : "failed");
     return ok;
 }
 
+/* DoCalibration -> DoSetupV4 on FS-V4 */
+int avl_do_calibration(dse5400 *s)
+{
+    return avl_do_setup_v4(s, NULL, NULL);
+}
+
 /* DoInitializeScanner */
-static int do_initialize_scanner(dsd4 *s, dsd4_progress_fn cb, void *ud)
+static int do_initialize_scanner(dse5400 *s, dse5400_progress_fn cb, void *ud)
 {
     if (!avl_reset_to_initial_state(s, 0)) return 0;
     if (!av_test_unit_ready(s)) return 0;
@@ -475,18 +744,13 @@ static int do_initialize_scanner(dsd4 *s, dsd4_progress_fn cb, void *ud)
     if (!av_test_unit_ready(s)) return 0;
     av_delay_ticks(0x3d);
     if (cb) cb(ud, "calibrating", -1);
-    s->calibrating = 1;
-    s->init_calibration = 1;
-    if (!do_fsv1_calibration(s, 0)) return 0; /* DoFSV1Calibration(h, 99, 0): focus is the 3rd arg */
-    if (!calibration_data(s)) return 0;
-    s->calibrating = 0;
-    s->init_calibration = 0;
+    if (!avl_do_setup_v4(s, cb, ud)) return 0;
     s->state = 2;
     return 1;
 }
 
 /* InitializeScanner */
-int avl_initialize_scanner(dsd4 *s)
+int avl_initialize_scanner(dse5400 *s)
 {
     int ok = av_test_unit_ready(s);
     if (ok) {
@@ -502,9 +766,7 @@ int avl_initialize_scanner(dsd4 *s)
     return ok;
 }
 
-/* exported for the progress-reporting variant used by dsd4_initialize */
-int avl_initialize_scanner_cb(dsd4 *s, dsd4_progress_fn cb, void *ud);
-int avl_initialize_scanner_cb(dsd4 *s, dsd4_progress_fn cb, void *ud)
+int avl_initialize_scanner_cb(dse5400 *s, dse5400_progress_fn cb, void *ud)
 {
     int ok = av_test_unit_ready(s);
     if (ok && (s->state == 1 || s->state == 0)) {
@@ -514,22 +776,33 @@ int avl_initialize_scanner_cb(dsd4 *s, dsd4_progress_fn cb, void *ud)
     return ok;
 }
 
-/* DarkCalibrationData: re-measure dark shading at a non standard exposure. */
-int avl_dark_calibration(dsd4 *s, const double exp[3])
+/* DarkCalibrationV4 [0x132960..0x132999]:
+ * Issues SEND 0x91 (8 B) {gain_r, gain_g, gain_b, 0,0,0,0,0} then reads dark
+ * shading into Bank 8 (s->dark_nonstd). */
+int avl_dark_calibration(dse5400 *s, const double exp[3], uint8_t diffuser_type)
 {
     if (!av_is_ready(s, 0x168)) return 0;
+    uint8_t gcfg[8] = { s->gain_code[0], s->gain_code[1], s->gain_code[2], 0, 0, 0, 0, 0 };
+    if (!av_send(s, DT_DARK_CFG, 0, sizeof gcfg, gcfg)) return 0;
+
     sp_t p;
-    s->ab.optical = 0xc80;
-    avl_temp_scan_parameter(s, &p);
+    s->ab.optical = DSE5400_OPTICAL_DPI;
+    avl_temp_scan_parameter(s, &p, diffuser_type != 0, 0);
+    if (diffuser_type >= 1 && diffuser_type <= 6) {
+        p.diffuser_on = 1;
+        p.diffuser_bits = (uint8_t)(1u << (diffuser_type + 1));
+    }
     p.exp_r = (uint16_t)(int)(100.0 * exp[0]);
     p.exp_g = (uint16_t)(int)(100.0 * exp[1]);
     p.exp_b = (uint16_t)(int)(100.0 * exp[2]);
     if (!av_test_unit_ready(s)) return 0;
     s->calibrating = 1;
     s->init_calibration = 0;
-    avl_set_scan_parameter(s, &p);
+    int set_ok = avl_set_scan_parameter(s, &p);
     s->calibrating = 0;
-    uint8_t fmt[32];
+    if (!set_ok) return 0;
+
+    uint8_t fmt[CAL_FMT_LEN];
     if (!avl_get_calibration_format(s, fmt)) return 0;
     if (!av_test_unit_ready(s)) return 0;
     uint32_t count = 0;
@@ -540,36 +813,25 @@ int avl_dark_calibration(dsd4 *s, const double exp[3])
     if (!dark) { s->last_error = AVE_NOMEM; return 0; }
     fmt[3] = (uint8_t)(fmt[3] * 3);
     s->cal_count = count;
-    /* BuildDarkShadingTable */
+
+    const unsigned ch = (s->cal_mode == 2 || s->cal_mode == 3) ? 4u : 3u;
     cal_dark_shading(s, fmt, count, dark);
-    cal_dark_smooth(dark, count);
-    const unsigned ch = 3;
-    if (s->cal_mode == 3) {
-        unsigned c = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            if (i / ch < SHD_W) s->dark_raw[c][i / ch] = dark[i];
-            if (++c == ch) c = 0;
-        }
-    }
-    uint32_t n = count / 3;
-    if (n > SHD_W) n = SHD_W;
-    for (unsigned c = 0; c < 3; c++)
-        for (uint32_t i = 0; i < n; i++)
-            s->dark_nonstd[c][i] = s->dark_raw[c][i == n - 1 ? n - 1 : i + 1];
+    cal_dark_smooth(dark, count, ch);
+    shift_into_bank(s->dark_nonstd, dark, count, ch);
     free(dark);
     return 1;
 }
 
-/* ------------------------------------------------------- mechanics, focus */
+/* ------------------------------------------------ mechanics, focus, button */
 
-int avl_paper_feed(dsd4 *s)
+int avl_paper_feed(dse5400 *s)
 {
     if (!av_is_ready(s, 0x168)) return 0;
     return av_object_position(s, 2);
 }
 
 /* ReadHolderInfo: READ 0x87 (8 bytes) followed by a readiness check */
-int avl_read_holder(dsd4 *s, uint8_t info[8])
+int avl_read_holder(dse5400 *s, uint8_t info[8])
 {
     memset(info, 0, 8);
     if (!av_read(s, DT_HOLDER, 8, info)) return 0;
@@ -577,7 +839,7 @@ int avl_read_holder(dsd4 *s, uint8_t info[8])
 }
 
 /* SendHolderControl: frame 1..N moves to that frame, 0xff ejects. */
-int avl_send_holder_control(dsd4 *s, uint8_t frame)
+int avl_send_holder_control(dse5400 *s, uint8_t frame)
 {
     if (s->first_init && !av_is_ready(s, 0x168)) return 0;
     uint8_t info[8];
@@ -590,12 +852,14 @@ int avl_send_holder_control(dsd4 *s, uint8_t frame)
     return av_send(s, DT_HOLDER, 0, 8, b);
 }
 
-/* SetOpticalControl: SEND 0x88, big-endian word: pos|0x8000 for pos > 0,
- * -pos otherwise. */
-int avl_set_optical_control(dsd4 *s, int16_t pos)
+/* SetOpticalControl [0x127d3c..0x127e68]:
+ * Clamps position to [-190, +190] (±0xbe) and adds force bypass flag. */
+int avl_set_optical_control(dse5400 *s, int16_t pos, int force)
 {
+    if (pos > DSE5400_FOCUS_HW_LIMIT) pos = DSE5400_FOCUS_HW_LIMIT;
+    if (pos < -DSE5400_FOCUS_HW_LIMIT) pos = -DSE5400_FOCUS_HW_LIMIT;
     if (!av_is_ready(s, 600)) return 0;
-    if (pos == s->last_focus) return 1;
+    if (!force && pos == s->last_focus) return 1;
     uint8_t b[8] = { 0 };
     uint16_t w = pos < 1 ? (uint16_t)(-pos) : (uint16_t)(pos | 0x8000);
     put_be16(b, w);
@@ -604,8 +868,26 @@ int avl_set_optical_control(dsd4 *s, int16_t pos)
     return ok;
 }
 
+/* ReadPushButton [0x129df4..0x129f30]:
+ * READ 0xA1 (8 B); if buf[0] & 1, clear latch via SEND 0xA1 {1,0,0,0,0,0,0,0};
+ * reports *pressed = 1 when buf[0] == 1. */
+int avl_read_button(dse5400 *s, int *pressed)
+{
+    if (pressed) *pressed = 0;
+    if (s->scanning || s->busy) return 1;
+    if (!av_is_ready(s, 0x168)) return 0;
+    uint8_t b[8] = { 0 };
+    if (!av_read(s, DT_BUTTON, sizeof b, b)) return 0;
+    if (b[0] & 0x01) {
+        if (b[0] == 1 && pressed) *pressed = 1;
+        uint8_t clr[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+        if (!av_send(s, DT_BUTTON, 0, sizeof clr, clr)) return 0;
+    }
+    return 1;
+}
+
 /* Convert16BitGammaTable + SetGammaTable */
-int avl_set_gamma_table(dsd4 *s, const uint8_t *t, uint8_t channel, uint32_t size)
+int avl_set_gamma_table(dse5400 *s, const uint8_t *t, uint8_t channel, uint32_t size)
 {
     uint8_t out[0x200];
     uint32_t per = size >> 8;
@@ -626,8 +908,7 @@ int avl_set_gamma_table(dsd4 *s, const uint8_t *t, uint8_t channel, uint32_t siz
 
 /* ---------------------------------------------------- scan parameters */
 
-/* ChkScanMainParm */
-static int chk_scan_main_parm(dsd4 *s, sp_t *p)
+static int chk_scan_main_parm(dse5400 *s, sp_t *p)
 {
     if (!(p->flags & SPF_PIXELMODE)) {
         if (!p->width || !p->length) return 0;
@@ -641,32 +922,37 @@ static int chk_scan_main_parm(dsd4 *s, sp_t *p)
     return 1;
 }
 
-static int send_asic_shading_data(dsd4 *s, const sp_t *p);
-static int set_scan_parameter_ex(dsd4 *s, sp_t *p);
+static int send_asic_shading_data(dse5400 *s, const sp_t *p);
+static int set_scan_parameter_ex(dse5400 *s, sp_t *p);
 
-/* SetScanParameter */
-int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
+/* SetScanParameterV4 [0x134040..0x134efc] */
+int avl_set_scan_parameter(dse5400 *s, const sp_t *in)
 {
-    /* MFSScsiGetScannerInfo(): the bus type of a USB scanner is 4 */
-    const int bus_type = 4;
     if (!s->ability_valid && !avl_get_scanner_ability(s)) return 0;
 
     sp_t p = *in;
-    if (!(p.flags & SPF_EXTENDED)) { p.nonstd_dark = 0; p.exp_ir = 0; } /* only 0x45 bytes copied */
+    if (!(p.flags & SPF_EXTENDED)) {
+        p.nonstd_dark = 0;
+        p.diffuser_bits = 0;
+        p.exp_ir = 0;
+        p.diffuser_on = 0;
+        p.manual_focus_keep = 0;
+        p.subx_half = 0;
+    }
     if (!p.xres || !p.yres) { s->last_error = AVE_PARAM; return 0; }
 
-    s->ulx3200 = (uint16_t)((uint32_t)p.ulx * 0xc80u / p.xres);
-    p.uly = (uint16_t)((uint32_t)p.uly * 0xc80u / p.yres);
-    if (bus_type == 2)
-        s->one_line = p.multi_sample && p.film_flag == 1 && p.focus_mode != 1;
-    else
-        s->one_line = p.multi_sample && p.focus_mode != 1 && p.film_flag == 1 && (p.flags & SPF_IR);
-    if (s->one_line) { s->last_error = AVE_PARAM; return 0; } /* not used with USB */
+    /* Double-clock flag [toc+0x37ac]: xres > 1350 && !calibrating */
+    s->double_clock = (p.xres > DSE5400_DOUBLE_CLOCK_DPI && !s->calibrating) ? 1 : 0;
+
+    s->ulx5400 = (uint16_t)((uint32_t)p.ulx * 0x1518u / p.xres);
+    p.uly = (uint16_t)((uint32_t)p.uly * 0x1518u / p.yres);
+    s->one_line = p.multi_sample && p.focus_mode != 1 && p.film_flag == 1 && (p.flags & SPF_IR);
+    if (s->one_line) { s->last_error = AVE_PARAM; return 0; }
 
     s->gray_from_color = p.mode == 2;
     if (s->gray_from_color) { p.mode = 4; p.bits = (uint8_t)(p.bits * 3); }
     s->base_unit = (p.flags & SPF_BASE2400) ? 0x960 : 300;
-    p.ulx = s->ulx3200;
+    p.ulx = s->ulx5400;
     if (!chk_scan_main_parm(s, &p)) { s->last_error = AVE_PARAM; return 0; }
 
     s->flag4000 = 0;
@@ -689,14 +975,18 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
     s->xscale = 0;
     if (s->ab.f64 & 8) {
         p.b0d = 0;
-        if (!s->calibrating || s->init_calibration) avl_set_optical_control(s, p.focus);
+        /* [0x1343a4..0x134400]: skip SetOpticalControl when calibrating or manual_focus_keep */
+        if (!s->calibrating && !p.manual_focus_keep) {
+            if (!avl_set_optical_control(s, p.focus, (p.flags & SPF_0080) ? 1 : 0))
+                return 0;
+        }
         s->focus_flag = (p.flags & SPF_FOCUS) != 0;
     }
     s->req_lines = p.lines;
     uint16_t req_pixels = p.pixels;
 
     if (s->scanner_type != 5 && !s->speed_mode) {
-        s->last_error = AVE_PARAM; /* the speed_mode == 0 timing path is never used */
+        s->last_error = AVE_PARAM;
         return 0;
     }
     if (p.mode > 1) {
@@ -706,37 +996,44 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
         else
             r = (p.length + (uint32_t)p.lines * s->base_unit - 1) / p.length;
         r &= 0xffff;
+        /* Exact DS116E MFSBaseLib [0x1344f4..0x1346fc] resolution snapping */
         s->yscale = 1;
-        if (p.final_scan != 1) {
-            if (r == 100 || r == 200 || r == 400 || r == 800 || r == 0x640 || r == 0xc80) s->yscale = 0;
+        if (p.final_scan == 1) {
+            if (r == 5400) s->yscale = 0;
         } else {
-            if (r == 800 || r == 0x640 || r == 0xc80) s->yscale = 0;
+            if (r == 168 || r == 337 || r == 675 || r == 1350 || r == 2700 || r == 5400)
+                s->yscale = 0;
         }
         if (p.final_scan == 1) {
-            if (r > 0x640) r = 0xc80;
-            else if (r > 800) r = 0x640;
-            else r = 800;
+            if (p.flags & SPF_IR) {
+                r = (r > 1350) ? 5400 : 2700;
+            } else {
+                if (r > 1350) r = 5400;
+                else if (r > 675) r = 2700;
+                else if (r > 337) r = 1350;
+                else r = 675;
+            }
         } else {
-            if (r > 0x640) r = 0xc80;
-            else if (r > 800) r = 0x640;
-            else if (r > 400) r = 800;
-            else if (r > 200) r = 400;
-            else if (r > 100) r = 200;
-            else r = 100;
+            if (r > 2700) r = 5400;
+            else if (r > 1350) r = 2700;
+            else if (r > 675) r = 1350;
+            else if (r > 337) r = 675;
+            else if (r > 168) r = 337;
+            else r = 168;
         }
-        if (p.index_last) { r = 400; s->yscale = 1; }
-        s->xsub = (uint16_t)(0xc80 / r);
+        if (p.index_last) { r = 337; s->yscale = 1; }
+        if (p.index_not_last && r == 5400) { r = 2700; s->yscale = 0; }
+        s->xsub = (uint16_t)(5400u / r);
+        if (p.subx_half) s->xsub = (uint16_t)(s->xsub / 2u);
         if (!p.index_last) {
             if (s->yscale && !p.index_not_last)
                 p.lines = (uint16_t)(int)(0.5 + ((double)p.length * (double)r) / (double)p.yres);
         } else {
-            p.lines = 0x249;
+            p.lines = 0x1e7; /* 487 */
         }
         p.yres = (uint16_t)r;
     }
     if (s->probe_yres && p.mode > 1 && p.yres == s->ab.optical) {
-        /* research probe: a vertical resolution above the optical one, sent
-         * as is (the original clamps it and rescales on the host) */
         p.lines = (uint16_t)((uint32_t)p.lines * s->probe_yres / p.yres);
         s->req_lines = p.lines;
         p.yres = s->probe_yres;
@@ -745,7 +1042,6 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
     }
     if (s->b200) s->b202 = (uint16_t)(p.yres / (s->optical_res / s->b200));
     s->scan_lines = p.lines;
-    if (s->caps & 0x10) { s->last_error = AVE_PARAM; return 0; } /* line packing: not on Dual IV */
 
     uint32_t align;
     if (p.mode == 4) align = s->ab.align_color;
@@ -755,9 +1051,7 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
     if (!align) align = 1;
 
     s->line_bytes = (uint16_t)(((uint32_t)p.pixels * p.bits) >> 3);
-    if (p.mode < 2) {
-        s->line_bytes = (uint16_t)(((uint32_t)p.pixels * p.bits) >> 3);
-    } else {
+    if (p.mode >= 2) {
         s->xscale = s->yscale;
         p.pixels = (uint16_t)(align * ((align + ((uint32_t)p.yres * p.width) / p.xres - 1) / align));
         p.xres = p.yres;
@@ -768,7 +1062,6 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
         }
         if (in->pixels < p.pixels) s->xscale = 1;
         if (s->probe_yres && p.yres == s->probe_yres) {
-            /* keep the horizontal sampling at the optical resolution */
             p.xres = s->ab.optical;
             p.pixels = (uint16_t)(align * ((in->pixels + (align - 1)) / align));
             s->xscale = 0;
@@ -783,11 +1076,11 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
         p.length = s->scan_lines;
     }
     if (s->xscale == 1) {
-        dsd4_logf(s, 1, "width %u is not a multiple of %u: host X scaling is not supported", req_pixels, align);
+        dse5400_logf(s, 1, "width %u is not a multiple of %u: host X scaling is not supported", req_pixels, align);
         s->last_error = AVE_PARAM;
         return 0;
     }
-    /* vertical resampling step [b258] (single precision as in the original) */
+
     const int deep = p.bits == 0x30 || p.bits == 0x10;
     const float scale = deep ? 10000.0f : 1000000.0f;
     float st;
@@ -800,18 +1093,26 @@ int avl_set_scan_parameter(dsd4 *s, const sp_t *in)
     s->yacc = (uint32_t)scale;
     s->yden = 0;
 
+    s->active_diffuser = p.diffuser_on;
+    s->active_subx_half = p.subx_half;
+    s->active_nonstd_dark = (uint8_t)(p.nonstd_dark == 1);
+
     int ok = set_scan_parameter_ex(s, &p);
-    if (ok && !s->calibrating) ok = send_asic_shading_data(s, &p);
-    dsd4_logf(s, 2, "SetScanParameter %s: %ux%u px @ %u/%u dpi, line %u B (out %u B), yscale %u xscale %u",
-              ok ? "ok" : "failed", s->scan_pixels, s->scan_lines, p.xres, p.yres,
-              s->scan_line_bytes, s->line_bytes, s->yscale, s->xscale);
+    /* DS116E MFSBaseLib [0x134ebc..0x134ee4]: skips SendAsicShaddingData when
+     * calibrating OR when SPF_IR (0x0001) is set. */
+    if (ok && !s->calibrating && !(p.flags & SPF_IR))
+        ok = send_asic_shading_data(s, &p);
+    dse5400_logf(s, 2, "SetScanParameterV4 %s: %ux%u px @ %u/%u dpi, line %u B (out %u B), ir %d ms %d gd %d dc %d",
+                 ok ? "ok" : "failed", s->scan_pixels, s->scan_lines, p.xres, p.yres,
+                 s->scan_line_bytes, s->line_bytes, s->ir_mode, s->multisample,
+                 p.diffuser_on, s->double_clock);
     return ok;
 }
 
-/* SetScanParameterEx: build and send the SET WINDOW block. */
-static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
+/* SetScanParameterEx (V4) [0x134f30..0x1359b4]: build and send SET WINDOW. */
+static int set_scan_parameter_ex(dse5400 *s, sp_t *p)
 {
-    uint8_t w[0x48];
+    uint8_t w[0x50];
     memset(w, 0, sizeof w);
     uint8_t *d = w + 8; /* window descriptor */
     s->focus_param = (uint16_t)p->focus;
@@ -823,7 +1124,8 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
         ext = 1;
         if (s->ab.f64 & 8) {
             if (s->ae_override[0] == 0.0) {
-                er = p->exp_r; eg = p->exp_g; eb = p->exp_b; eir = p->exp_ir;
+                er = p->exp_r; eg = p->exp_g; eb = p->exp_b;
+                eir = p->exp_ir ? p->exp_ir : 100;
             } else {
                 er = (uint16_t)(int)(100.0 * s->ae_override[0]);
                 eg = (uint16_t)(int)(100.0 * s->ae_override[1]);
@@ -839,6 +1141,7 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
     put_be16(w + 6, ext ? 0x3e : 0x33);
     s->multisample = (p->flags & SPF_MULTISAMPLE) != 0;
     if (s->multisample) xfer++;
+    xfer += 2; /* V4 ALWAYS adds 2 [0x1357ac / 0x1357b4]: 0x48 ext, 0x49 ext+MS */
 
     put_be16(d + 2, p->xres);
     put_be16(d + 4, p->yres);
@@ -860,13 +1163,14 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
     case 4: d[25] = 5; break;
     default: s->last_error = 0x75; return 0;
     }
+    /* Audit Fix #1 [0x1352c4..0x1352f0]: 12-bit (0x0c) for 48-bit RGB & 16-bit gray */
     s->is16 = 1;
     uint8_t bpc = p->bits;
     if (bpc == 0x18) { bpc = 8; s->is16 = 0; }
-    else if (bpc == 0x30 || bpc == 0x10) bpc = 12;
+    else if (bpc == 0x30 || bpc == 0x10) bpc = 0x0c;
     d[26] = bpc;
     s->lineart = 0;
-    uint16_t ht = v; /* the original reuses the contrast temporary here */
+    uint16_t ht = v;
     if (d[25] == 0) { ht = 0; s->lineart = 1; }
     else if (d[25] == 1) {
         ht = p->halftone;
@@ -888,7 +1192,7 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
     if (p->mode == 4) bs1 |= 0x20;
     else if (p->mode == 2) {
         switch (p->gray_filter) {
-        case 0: bs1 |= 0x30; break; /* (b1ea | 0x10) is never 0 */
+        case 0: bs1 |= 0x30; break;
         case 1: bs1 |= 0x08; break;
         case 2: bs1 |= 0x10; break;
         case 3: bs1 |= 0x18; break;
@@ -910,9 +1214,13 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
     if (p->flags & SPF_MULTISAMPLE) { bs3 |= 2; d[61] = p->multi_sample; }
     if (p->flags & SPF_0080) bs3 |= 0x80;
     if (p->index_not_last == 1) bs3 |= 0x40;
-    if ((p->flags & SPF_IR) && s->cal_mode == 2) { s->ir_mode = 1; bs3 |= 1; }
-    else s->ir_mode = 0;
-    bs3 |= 0x10;
+    if ((p->flags & SPF_IR) && (s->cal_mode == 2 || s->cal_mode == 3)) {
+        s->ir_mode = 1;
+        bs3 |= 0x01;
+    } else {
+        s->ir_mode = 0;
+        bs3 |= 0x10; /* V4 [0x135548..0x135689]: bit 0x10 ONLY when !IR */
+    }
     s->flag4000 = 0;
     if ((p->flags & SPF_EXTENDED) && (p->flags & SPF_4000)) { s->flag4000 = 1; bs2 |= 8; }
     d[49] = bs2;
@@ -922,12 +1230,24 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
     put_be16(d + 55, eb);
     d[57] = bs3;
 
+    /* V4 desc[62] [0x135639..0x1357d4]: Grain Dissolver + manual focus keep */
+    uint8_t b62 = 0;
+    if (p->diffuser_on) b62 = (uint8_t)(0x01 | (p->diffuser_bits & 0xfc));
+    if (p->manual_focus_keep) b62 |= 0x02;
+    d[62] = b62;
+
     if (!av_set_window(s, xfer, w)) return 0;
 
     s->image_mode = p->mode;
     s->aaa2 = p->mode == 4 ? s->scan_line_bytes / 3 : s->scan_line_bytes;
     s->raw_remaining = (uint32_t)s->scan_line_bytes * s->scan_lines;
-    s->out_remaining = (uint32_t)s->line_bytes * s->req_lines;
+    if (s->ir_mode && (s->cal_mode == 2 || s->cal_mode == 3)) {
+        if (p->mode == 2) s->out_remaining = (uint32_t)s->line_bytes * s->req_lines * 2u;
+        else if (p->mode == 4) s->out_remaining = (((uint32_t)s->line_bytes * s->req_lines) / 3u) * 4u;
+        else s->out_remaining = (uint32_t)s->line_bytes * s->req_lines;
+    } else {
+        s->out_remaining = (uint32_t)s->line_bytes * s->req_lines;
+    }
     if (p->flags & SPF_MULTI_SCAN) {
         s->raw_remaining *= p->multi_scan;
         s->out_remaining *= p->multi_scan;
@@ -936,51 +1256,119 @@ static int set_scan_parameter_ex(dsd4 *s, sp_t *p)
         s->raw_remaining *= p->multi_sample;
         s->out_remaining *= p->multi_sample;
     }
+    /* V4 [0x135964..0x135990]: 2x pairing inside 3-line IR+MS wire blocks */
+    if (s->ir_mode && s->multisample) {
+        s->raw_remaining >>= 1;
+        s->out_remaining >>= 1;
+    }
     if (s->gray_from_color) s->out_remaining /= 3;
     s->ring_count = (uint16_t)((uint32_t)s->line_distance * (p->yres + 1u) / s->ab.optical + 2);
     s->y_line = 0;
     s->leftover = 0;
+    s->first_line_pending = 1;
     return 1;
 }
 
-/* SendAsicShaddingData: box-average the 3200 dpi shading tables down to the
- * scan resolution and SEND them (little-endian words, dark = qualifiers 3..5,
- * white = 0..2).  With multi-sampling the tables are repeated. */
-static int send_asic_shading_data(dsd4 *s, const sp_t *p)
+/* SendAsicShaddingData (V4) [0x135a80..0x138201]:
+ * Selects dark/white bank from (nonstd_dark, diffuser_on, subx_half) and packs
+ * IR + multi-sample segments verbatim:
+ *   ir=0, ms=0: [ch]                    (n * 2)
+ *   ir=0, ms=2: [ch, ch]                (n * 4)
+ *   ir=0, ms>=4: [ch, ch, ch, ch]       (n * 8)
+ *   ir=1, ms=0: [IR, R], [0, G], [0, B] (n * 4)
+ *   ir=1, ms=2: [IR, ch, ch]            (n * 6)
+ *   ir=1, ms>=4: [IR, ch, ch, IR, ch, ch] (n * 12) */
+static int send_asic_shading_data(dse5400 *s, const sp_t *p)
 {
     const uint32_t n = s->scan_pixels;
     const uint32_t sub = s->xsub ? s->xsub : 1;
-    uint32_t start = s->ulx3200 + (p->is_aps == 1 ? 0x288 : 0);
-    unsigned rep = 1;
-    if (!s->ir_mode && p->multi_sample) rep = p->multi_sample == 2 ? 2 : 4;
+    uint32_t start = s->ulx5400;
     if (start + n * sub > SHD_W) {
-        dsd4_logf(s, 1, "scan area exceeds the shading table (start %u + %u x %u)", start, n, sub);
+        dse5400_logf(s, 1, "scan area exceeds shading table (start %u + %u x %u > %u)", start, n, sub, SHD_W);
         s->last_error = AVE_PARAM;
         return 0;
     }
-    uint8_t *buf = malloc((size_t)n * 2 * rep);
-    if (!buf) { s->last_error = AVE_ALLOC; return 0; }
+    const unsigned ms = p->multi_sample;
+    const uint32_t words_per_px = s->ir_mode
+        ? (ms == 0 ? 2u : (ms == 2 ? 3u : 6u))
+        : (ms == 0 ? 1u : (ms == 2 ? 2u : 4u));
+    const uint32_t bytes = n * words_per_px * 2u;
+
+    uint16_t *ch_avg = malloc((size_t)n * 2u);
+    uint16_t *ir_avg = malloc((size_t)n * 2u);
+    uint8_t  *buf    = malloc((size_t)bytes);
+    if (!ch_avg || !ir_avg || !buf) {
+        free(ch_avg); free(ir_avg); free(buf);
+        s->last_error = AVE_ALLOC;
+        return 0;
+    }
+
     int ok = 1;
     for (int pass = 0; pass < 2 && ok; pass++) {
-        const uint16_t (*tab)[SHD_W] = pass == 0 ? (p->nonstd_dark == 1 ? s->dark_nonstd : s->dark) : s->white;
+        const uint16_t (*tab)[SHD_W];
+        if (pass == 0) {
+            tab = (p->nonstd_dark == 1) ? s->dark_nonstd
+                : p->diffuser_on        ? s->dark_diffuser
+                : p->subx_half          ? s->dark_dblclk
+                                        : s->dark;
+        } else {
+            tab = p->diffuser_on        ? s->white_diffuser
+                : p->subx_half          ? s->white_dblclk
+                                        : s->white;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t sum = 0;
+            for (uint32_t k = 0; k < sub; k++) sum += tab[3][start + i * sub + k];
+            ir_avg[i] = (uint16_t)(sum / sub);
+        }
         for (unsigned c = 0; c < 3 && ok; c++) {
             for (uint32_t i = 0; i < n; i++) {
                 uint32_t sum = 0;
                 for (uint32_t k = 0; k < sub; k++) sum += tab[c][start + i * sub + k];
-                put_le16(buf + 2 * i, (uint16_t)(sum / sub));
+                ch_avg[i] = (uint16_t)(sum / sub);
             }
-            for (unsigned r = 1; r < rep; r++) memcpy(buf + (size_t)r * n * 2, buf, (size_t)n * 2);
-            ok = av_send(s, DT_SHADING, (uint16_t)(pass == 0 ? 3 + c : c), n * 2 * rep, buf);
+            if (!s->ir_mode) {
+                for (uint32_t r = 0; r < words_per_px; r++) {
+                    uint8_t *dst = buf + (size_t)r * n * 2u;
+                    for (uint32_t i = 0; i < n; i++) put_le16(dst + 2u * i, ch_avg[i]);
+                }
+            } else if (ms == 0) {
+                /* 1x IR: qual 3/0 = [IR, R], qual 4/1 = [0, G], qual 5/2 = [0, B] */
+                uint8_t *ir_dst = buf;
+                uint8_t *c_dst  = buf + (size_t)n * 2u;
+                if (c == 0) {
+                    for (uint32_t i = 0; i < n; i++) put_le16(ir_dst + 2u * i, ir_avg[i]);
+                } else {
+                    memset(ir_dst, 0, (size_t)n * 2u);
+                }
+                for (uint32_t i = 0; i < n; i++) put_le16(c_dst + 2u * i, ch_avg[i]);
+            } else {
+                /* 2x: [IR, ch, ch]; 4x/8x: [IR, ch, ch, IR, ch, ch] */
+                uint32_t reps = (ms == 2) ? 1u : 2u;
+                for (uint32_t r = 0; r < reps; r++) {
+                    uint8_t *seg = buf + (size_t)r * 3u * n * 2u;
+                    uint8_t *ir_dst = seg;
+                    uint8_t *c1_dst = seg + (size_t)n * 2u;
+                    uint8_t *c2_dst = seg + (size_t)2u * n * 2u;
+                    for (uint32_t i = 0; i < n; i++) {
+                        put_le16(ir_dst + 2u * i, ir_avg[i]);
+                        put_le16(c1_dst + 2u * i, ch_avg[i]);
+                        put_le16(c2_dst + 2u * i, ch_avg[i]);
+                    }
+                }
+            }
+            ok = av_send(s, DT_SHADING, (uint16_t)(pass == 0 ? 3 + c : c), bytes, buf);
         }
     }
+    free(ch_avg);
+    free(ir_avg);
     free(buf);
     return ok;
 }
 
 /* ---------------------------------------------------- acceleration table */
 
-/* ui_FillTable: exponential speed ramp, single precision as on the PPC. */
-static uint16_t ui_fill_table(dsd4 *s, float k)
+static uint16_t ui_fill_table(dse5400 *s, float k)
 {
     uint32_t e = s->acc_start;
     uint16_t n = 1;
@@ -997,15 +1385,14 @@ static uint16_t ui_fill_table(dsd4 *s, float k)
     }
 }
 
-static uint32_t li_total_count(dsd4 *s, uint16_t n)
+static uint32_t li_total_count(dse5400 *s, uint16_t n)
 {
     uint32_t t = 0;
     for (uint16_t i = 0; i < n; i++) t += s->acc_table[i];
     return t;
 }
 
-/* FixTable: pad the ramp so that a * total is a multiple of b. */
-static void fix_table(dsd4 *s, uint16_t n)
+static void fix_table(dse5400 *s, uint16_t n)
 {
     uint32_t a = s->acc_a, b = s->acc_b;
     if (!a || !b) return;
@@ -1019,8 +1406,7 @@ static void fix_table(dsd4 *s, uint16_t n)
     }
 }
 
-/* GetAccTable: req = 24 byte answer of READ 0x6c (big-endian fields). */
-uint16_t avl_get_acc_table(dsd4 *s, const uint8_t req[24])
+uint16_t avl_get_acc_table(dse5400 *s, const uint8_t req[24])
 {
     memset(s->acc_table, 0, sizeof s->acc_table);
     uint16_t total = be16(req), ramp = be16(req + 2);
@@ -1046,38 +1432,82 @@ uint16_t avl_get_acc_table(dsd4 *s, const uint8_t req[24])
 
 /* ------------------------------------------------------------ scanning */
 
-static void free_pack_buf(dsd4 *s)
+static void free_pack_buf(dse5400 *s)
 {
     free(s->pack_buf);
     s->pack_buf = NULL;
+    free(s->ir_pack_buf);
+    s->ir_pack_buf = NULL;
+    free(s->prev_rgb);
+    s->prev_rgb = NULL;
     free(s->accum);
     s->accum = NULL;
     s->pack_size = 0;
 }
 
-/* AllocatePackBuf */
-static int allocate_pack_buf(dsd4 *s)
+/* AllocatePackBuf: safe chunk cap >= 94,176 B (3 x 31,392 B for 5400 dpi MS+IR)
+ * so integer division by scan_line_bytes never truncates to 0 lines! */
+static int allocate_pack_buf(dse5400 *s)
 {
-    uint32_t sz = s->flag4000 ? (0xa000u / s->scan_line_bytes) * s->scan_line_bytes : 0x10000;
     s->saved_line_bytes = s->line_bytes;
     s->saved_scan_line_bytes = s->scan_line_bytes;
     if (!s->scan_line_bytes) return 0;
-    if (s->raw_remaining < sz) sz = s->scan_line_bytes * (s->raw_remaining / s->scan_line_bytes);
-    else sz = s->scan_line_bytes * (sz / s->scan_line_bytes);
-    if (sz == 0) sz = s->scan_line_bytes; /* line wider than 64 KiB: one line at a time */
-    s->pack_buf = malloc(sz + 16);
+
+    uint32_t cap = s->flag4000 ? 0x18000u : 0x18000u; /* 98,304 B >= 3 * 31,392 */
+    if (s->ir_mode) {
+        uint32_t wire_mult = s->multisample ? 3u : 2u;
+        uint32_t per_line_wire = (uint32_t)s->scan_line_bytes * wire_mult;
+        uint32_t lines_fit = cap / per_line_wire;
+        if (lines_fit < 1) lines_fit = 1;
+        uint32_t sz = lines_fit * (uint32_t)s->scan_line_bytes;
+        if (s->raw_remaining < sz) {
+            uint32_t rem_lines = s->raw_remaining / s->scan_line_bytes;
+            sz = rem_lines ? rem_lines * (uint32_t)s->scan_line_bytes : s->scan_line_bytes;
+        }
+        uint32_t out_line = (s->image_mode == 2) ? (uint32_t)s->scan_line_bytes * 2u
+                                                 : ((uint32_t)s->scan_line_bytes / 3u) * 4u;
+        uint32_t nl_max = sz / s->scan_line_bytes;
+        uint32_t pack_bytes = nl_max * out_line;
+        s->pack_buf = malloc((size_t)pack_bytes + 32u);
+        /* [0 .. 3*sz): raw 2x/3x wire; [3*sz .. 5*sz): 2x post-MS staging */
+        s->ir_pack_buf = malloc((size_t)sz * 5u + 32u);
+        s->prev_rgb = calloc((size_t)s->scan_line_bytes + 16u, 1);
+        s->accum = calloc(0x10000, sizeof *s->accum);
+        if (!s->pack_buf || !s->ir_pack_buf || !s->prev_rgb || !s->accum) {
+            s->last_error = AVE_NOMEM;
+            free_pack_buf(s);
+            return 0;
+        }
+        s->pack_size = sz;
+        s->b1d2 = nl_max;
+        return 1;
+    }
+
+    uint32_t lines_fit = cap / s->scan_line_bytes;
+    if (lines_fit < 1) lines_fit = 1;
+    uint32_t sz = lines_fit * (uint32_t)s->scan_line_bytes;
+    if (s->raw_remaining < sz) {
+        uint32_t rem_lines = s->raw_remaining / s->scan_line_bytes;
+        sz = rem_lines ? rem_lines * (uint32_t)s->scan_line_bytes : s->scan_line_bytes;
+    }
+    s->pack_buf = malloc((size_t)sz + 16u);
     s->accum = calloc(0x10000, sizeof *s->accum);
-    if (!s->pack_buf || !s->accum) { s->last_error = AVE_NOMEM; free_pack_buf(s); return 0; }
+    if (!s->pack_buf || !s->accum) {
+        s->last_error = AVE_NOMEM;
+        free_pack_buf(s);
+        return 0;
+    }
     s->pack_size = sz;
     s->b1d2 = sz / s->scan_line_bytes;
     return 1;
 }
 
-/* StartScan: RESERVE, SCAN, then answer the acceleration table requests. */
-int avl_start_scan(dsd4 *s)
+/* StartScan: RESERVE, SCAN, then answer acceleration table requests. */
+int avl_start_scan(dse5400 *s)
 {
     s->scanning = 1;
     s->read_failed = 0;
+    s->first_line_pending = 1;
     int ok = allocate_pack_buf(s);
     if (ok) {
         ok = 0;
@@ -1089,13 +1519,13 @@ int avl_start_scan(dsd4 *s)
                     uint8_t req[0x18] = { 0 };
                     int r = av_read(s, DT_ACCEL_TABLE, sizeof req, req);
                     ok = r;
-                    if (req[17] == 0) break; /* no (more) tables wanted */
+                    if (req[17] == 0) break;
                     uint16_t total = be16(req), ramp = be16(req + 2);
                     uint16_t lo = be16(req + 12), hi = be16(req + 14);
                     if (lo < hi || hi == 0 || total <= ramp) { ok = 0; break; }
                     if (req[16] == 0 && r) {
                         uint16_t n = avl_get_acc_table(s, req);
-                        dsd4_logf(s, 2, "acceleration table %u: %u entries, %u->%u", idx, n, lo, hi);
+                        dse5400_logf(s, 2, "acceleration table %u: %u entries, %u->%u", idx, n, lo, hi);
                         av_send(s, DT_ACCEL_TABLE, idx, n, s->acc_table);
                     }
                     idx++;
@@ -1110,21 +1540,29 @@ int avl_start_scan(dsd4 *s)
     return ok;
 }
 
-/* GetUnpackData: fill s->chunk_bytes bytes of 'dst'. */
-static int get_unpack_data(dsd4 *s, uint8_t *dst)
+/* GetUnpackData [0x123aa0..0x123e90]: fill s->chunk_bytes bytes of 'dst'. */
+static int get_unpack_data(dse5400 *s, uint8_t *dst)
 {
     if (s->yscale == 2) { s->last_error = AVE_PARAM; return 0; }
     s->delivered = 0;
     uint8_t *out = dst;
-    const uint32_t samples = (s->gray_from_color ? 1u : 3u) * s->req_pixels; /* uVar7 = iVar12 * [aaa4] */
-    const int whole = s->gray_from_color && s->raw_remaining == s->chunk_bytes; /* bVar2 */
+    const uint32_t eff_ch = s->ir_mode ? (s->gray_from_color ? 2u : 4u)
+                                       : (s->gray_from_color ? 1u : 3u);
+    const uint32_t samples = eff_ch * s->req_pixels;
+    const int whole = s->gray_from_color && !s->ir_mode && s->raw_remaining == s->chunk_bytes;
     uint32_t want = s->chunk_bytes;
+
     for (;;) {
         while (s->leftover == 0) {
+            if (dse5400i_should_cancel(s)) {
+                s->last_error = AVE_CANCELLED;
+                memset(out, 0xff, s->chunk_bytes - s->delivered);
+                return 0;
+            }
             s->line_bytes = s->saved_line_bytes;
             s->scan_line_bytes = s->saved_scan_line_bytes;
             uint32_t n = s->pack_size;
-            if (s->caps & 0x200) {
+            if ((s->caps & 0x200) && !s->ir_mode) {
                 uint32_t m = (uint32_t)s->saved_scan_line_bytes * (s->chunk_bytes / s->saved_line_bytes);
                 if (m <= s->pack_size) n = m;
             }
@@ -1134,50 +1572,116 @@ static int get_unpack_data(dsd4 *s, uint8_t *dst)
                 if (n == 0) return 1;
             }
             s->raw_remaining -= n;
+
             uint8_t *b = s->pack_buf;
-            if (!av_read(s, DT_IMAGE, n, b)) {
-                memset(out, 0xff, s->chunk_bytes - s->delivered);
-                return 0;
-            }
-            if (s->is16) {
-                uint16_t *w = (uint16_t *)b;
-                for (uint32_t i = 0; i < n / 2; i++) w[i] = le16(b + 2 * i);
-            }
-            if (s->is16) {
-                uint16_t *w = (uint16_t *)b;
-                if (s->gray_from_color) {
-                    for (uint32_t i = 0; i < n / 6; i++)
-                        w[i] = s->cal_mode == 3 ? w[i * 3 + 1] : (uint16_t)(w[i * 3 + 1] << 4);
-                    n /= 3;
-                    s->scan_line_bytes /= 3;
-                    s->line_bytes /= 3;
-                } else if (s->cal_mode != 3) {
-                    for (uint32_t i = 0; i < n / 2; i++) w[i] = (uint16_t)(w[i] << 4);
+            uint32_t bytes = 0;
+            uint32_t out_lb = s->line_bytes;
+            uint32_t out_slb = s->scan_line_bytes;
+
+            if (s->ir_mode) {
+                uint32_t wire_mult = s->multisample ? 3u : 2u;
+                uint32_t wire_n = n * wire_mult;
+                if (!av_read(s, DT_IMAGE, wire_n, s->ir_pack_buf)) {
+                    memset(out, 0xff, s->chunk_bytes - s->delivered);
+                    return 0;
                 }
-            } else if (s->gray_from_color) {
-                for (uint32_t i = 0; i < n / 3; i++) b[i] = b[i * 3 + 1];
-                n /= 3;
-                s->scan_line_bytes /= 3;
-                s->line_bytes /= 3;
+                if (s->is16) {
+                    uint16_t *w = (uint16_t *)s->ir_pack_buf;
+                    for (uint32_t i = 0; i < wire_n / 2u; i++) w[i] = le16(s->ir_pack_buf + 2u * i);
+                }
+                const uint8_t *in2 = s->ir_pack_buf;
+                if (s->multisample) {
+                    uint8_t *mid2 = s->ir_pack_buf + (size_t)s->pack_size * 3u;
+                    extract_multi_scan_with_ir(s, s->ir_pack_buf, mid2, n, s->saved_scan_line_bytes);
+                    in2 = mid2;
+                }
+                uint32_t nl = n / s->saved_scan_line_bytes;
+                unsigned raw_ch = (s->image_mode == 2) ? 1u : 3u;
+                do_extract_rgb_data(s, in2, b, nl, s->saved_scan_line_bytes, raw_ch, s->prev_rgb);
+
+                out_slb = (raw_ch == 3u) ? ((uint32_t)s->saved_scan_line_bytes / 3u) * 4u
+                                         : ((uint32_t)s->saved_scan_line_bytes * 2u);
+                out_lb  = (raw_ch == 3u) ? ((uint32_t)s->saved_line_bytes / 3u) * 4u
+                                         : ((uint32_t)s->saved_line_bytes * 2u);
+                bytes = nl * out_slb;
+
+                /* gray_from_color + IR [0x123c44..0x123d00]: extract G (+IR) */
+                if (s->gray_from_color && raw_ch == 3u) {
+                    uint32_t g_lb = (uint32_t)s->saved_line_bytes / 3u;
+                    uint32_t g_slb = (uint32_t)s->saved_scan_line_bytes / 3u;
+                    if (s->is16) {
+                        uint16_t *w = (uint16_t *)b;
+                        uint32_t npx = bytes / 8u;
+                        for (uint32_t i = 0; i < npx; i++) {
+                            w[i * 2u]     = w[i * 4u + 1u]; /* G */
+                            w[i * 2u + 1] = w[i * 4u + 3u]; /* IR */
+                        }
+                    } else {
+                        uint32_t npx = bytes / 4u;
+                        for (uint32_t i = 0; i < npx; i++) {
+                            b[i * 2u]     = b[i * 4u + 1u];
+                            b[i * 2u + 1] = b[i * 4u + 3u];
+                        }
+                    }
+                    out_lb = g_lb * 2u;
+                    out_slb = g_slb * 2u;
+                    bytes = nl * out_slb;
+                }
+                /* drop alignment padding per line */
+                if (out_slb != out_lb) {
+                    uint8_t *src = b, *d2 = b;
+                    for (uint32_t y = 0; y < nl; y++) {
+                        memmove(d2, src, out_lb);
+                        d2 += out_lb;
+                        src += out_slb;
+                    }
+                    bytes = nl * out_lb;
+                }
+            } else {
+                if (!av_read(s, DT_IMAGE, n, b)) {
+                    memset(out, 0xff, s->chunk_bytes - s->delivered);
+                    return 0;
+                }
+                if (s->is16) {
+                    uint16_t *w = (uint16_t *)b;
+                    for (uint32_t i = 0; i < n / 2u; i++) w[i] = le16(b + 2u * i);
+                }
+                if (s->is16) {
+                    uint16_t *w = (uint16_t *)b;
+                    if (s->gray_from_color) {
+                        for (uint32_t i = 0; i < n / 6u; i++)
+                            w[i] = s->cal_mode == 3 ? w[i * 3u + 1u] : (uint16_t)(w[i * 3u + 1u] << 4);
+                        n /= 3u;
+                        out_slb /= 3u;
+                        out_lb /= 3u;
+                    } else if (s->cal_mode != 3) {
+                        for (uint32_t i = 0; i < n / 2u; i++) w[i] = (uint16_t)(w[i] << 4);
+                    }
+                } else if (s->gray_from_color) {
+                    for (uint32_t i = 0; i < n / 3u; i++) b[i] = b[i * 3u + 1u];
+                    n /= 3u;
+                    out_slb /= 3u;
+                    out_lb /= 3u;
+                }
+                uint32_t nl = 0, total = n;
+                uint8_t *src = b, *d2 = b;
+                uint32_t step = whole ? n : out_slb;
+                while (step && step <= n) {
+                    if (s->xscale == 0 || s->xscale == 4) memmove(d2, src, out_lb);
+                    d2 += out_lb;
+                    src += step;
+                    nl++;
+                    n -= step;
+                }
+                bytes = whole ? total : out_lb * nl;
             }
-            /* horizontal: drop the alignment padding of every line */
-            uint32_t nl = 0, total = n;
-            uint8_t *src = b, *d2 = b;
-            uint32_t step = whole ? n : s->scan_line_bytes;
-            while (step && step <= n) {
-                if (s->xscale == 0 || s->xscale == 4) memmove(d2, src, s->line_bytes);
-                d2 += s->line_bytes;
-                src += step;
-                nl++;
-                n -= step;
-            }
-            uint32_t bytes = whole ? total : (uint32_t)s->line_bytes * nl;
-            /* vertical resampling (area averaging), [b20c] == 1 */
-            if (s->yscale == 1) {
+
+            /* vertical resampling (area averaging), yscale == 1 */
+            if (s->yscale == 1 && out_lb) {
                 uint8_t *o = b, *in = b;
                 uint32_t emitted = 0;
                 const uint32_t one = s->is16 ? 10000u : 1000000u;
-                for (uint32_t left = bytes; left; left -= s->line_bytes) {
+                for (uint32_t left = bytes; left >= out_lb; left -= out_lb) {
                     if (s->yacc < one) {
                         for (uint32_t k = 0; k < samples; k++)
                             s->accum[k] += (s->is16 ? ((uint16_t *)in)[k] : in[k]) * one;
@@ -1193,19 +1697,14 @@ static int get_unpack_data(dsd4 *s, uint8_t *dst)
                             s->accum[k] = s->yacc * v;
                         }
                         s->yden = s->yacc;
-                        o += s->line_bytes;
+                        o += out_lb;
                         emitted++;
                     }
-                    in += s->line_bytes;
+                    in += out_lb;
                     s->yacc += s->ystep;
                     s->y_line++;
-                    if (left < s->line_bytes) break;
                 }
-                bytes = (uint32_t)s->line_bytes * emitted;
-            }
-            if (s->gray_from_color) {
-                s->scan_line_bytes *= 3;
-                s->line_bytes *= 3;
+                bytes = out_lb * emitted;
             }
             s->leftover = bytes;
             s->leftover_ptr = b;
@@ -1226,24 +1725,33 @@ static int get_unpack_data(dsd4 *s, uint8_t *dst)
     }
 }
 
-/* ReadScan: deliver up to 'len' bytes (a whole number of output lines). */
-int avl_read_scan(dsd4 *s, void *dst, uint32_t len)
+/* ReadScan: deliver up to 'len' bytes (checks cancel hook — Audit Fix #11). */
+int avl_read_scan(dse5400 *s, void *dst, uint32_t len)
 {
     if (!s->scanning) { s->last_error = AVE_NOT_SCANNING; s->busy = 0; return 0; }
+    if (dse5400i_should_cancel(s)) { s->last_error = AVE_CANCELLED; s->busy = 0; return 0; }
     s->busy = 1;
     if (s->out_remaining == 0) { s->last_error = AVE_PARAM; s->busy = 0; return 1; }
     if (s->leftover == 0) {
         s->line_bytes = s->saved_line_bytes;
         s->scan_line_bytes = s->saved_scan_line_bytes;
     }
-    if (len % s->line_bytes != 0 && !s->gray_from_color) { s->last_error = AVE_PARAM; s->busy = 0; return 0; }
-    uint32_t n = len < s->out_remaining ? len : s->out_remaining;
-    if (s->gray_from_color) {
-        s->chunk_bytes = (n / s->req_pixels) * s->line_bytes;
-        if (len < s->chunk_bytes) s->chunk_bytes = len;
-    } else {
-        s->chunk_bytes = (n / s->line_bytes) * s->line_bytes;
+    uint32_t out_unit = s->line_bytes;
+    if (s->ir_mode) {
+        out_unit = s->gray_from_color ? ((uint32_t)s->line_bytes / 3u) * 2u
+                                      : ((uint32_t)s->line_bytes / 3u) * 4u;
+    } else if (s->gray_from_color) {
+        out_unit = (uint32_t)s->line_bytes / 3u;
     }
+    if (!s->gray_from_color && out_unit && len % out_unit != 0) {
+        s->last_error = AVE_PARAM;
+        s->busy = 0;
+        return 0;
+    }
+    uint32_t n = len < s->out_remaining ? len : s->out_remaining;
+    s->chunk_bytes = out_unit ? (n / out_unit) * out_unit : n;
+    if (s->chunk_bytes == 0) s->chunk_bytes = n;
+
     int ok = 0;
     uint32_t saved = s->raw_remaining;
     if (!s->read_failed) {
@@ -1251,10 +1759,11 @@ int avl_read_scan(dsd4 *s, void *dst, uint32_t len)
         if (ok) {
             n = s->delivered;
             if (s->caps & 0x1000) s->raw_remaining = saved;
-            else s->out_remaining -= n;
+            else s->out_remaining = s->out_remaining > n ? s->out_remaining - n : 0;
         }
     }
     if (!ok) {
+        if (s->last_error == AVE_CANCELLED) { s->busy = 0; return 0; }
         s->read_failed = 1;
         memset(dst, 0xff, len);
         s->busy = 0;
@@ -1263,13 +1772,13 @@ int avl_read_scan(dsd4 *s, void *dst, uint32_t len)
         if (s->last_error == 0x67) { free_pack_buf(s); return 0; }
         return 1;
     }
-    if (s->mirror) dsd4_logf(s, 1, "mirror flag set: image is horizontally flipped");
+    if (s->mirror) dse5400_logf(s, 1, "mirror flag set: image is horizontally flipped");
     s->busy = 0;
     return 1;
 }
 
 /* StopScan */
-int avl_stop_scan(dsd4 *s)
+int avl_stop_scan(dse5400 *s)
 {
     s->busy = 1;
     free_pack_buf(s);
@@ -1282,14 +1791,14 @@ int avl_stop_scan(dsd4 *s)
 
 /* ------------------------------------------------------------ firmware */
 
-/* InternalDownLoadFirmware: only acts when READ 0x90 byte 0 is non zero and
- * the firmware file is not older than the running firmware. */
-int avl_download_firmware(dsd4 *s, const char *path, int *downloaded)
+/* InternalDownLoadFirmware [0x128dc4..0x128e14]:
+ * FS-V4 searches for "FS-V4" (5 bytes) and reads version at match + 0x10. */
+int avl_download_firmware(dse5400 *s, const char *path, int *downloaded)
 {
     *downloaded = 0;
     uint8_t st[0x22] = { 0 };
     if (!av_read(s, DT_FIRMWARE, sizeof st, st)) return 0;
-    dsd4_logf(s, 2, "firmware status byte %02x", st[0]);
+    dse5400_logf(s, 2, "firmware status byte %02x", st[0]);
     if (st[0] == 0) return 1;
     uint8_t q[96] = { 0 };
     av_inquiry(s, q);
@@ -1308,15 +1817,19 @@ int avl_download_firmware(dsd4 *s, const char *path, int *downloaded)
     }
     fclose(f);
     long i = 0;
-    while (i < size && !(i + 6 <= size && memcmp(img + i, "FS-V31", 6) == 0)) i++;
-    long v = i + 8;
+    while (i < size && !(i + 5 <= size && memcmp(img + i, DSE5400_FW_PRODUCT_ID, 5) == 0)) i++;
+    long v = i + 0x10; /* FS-V4 version offset relative to "FS-V4" */
     int newer_or_same = 1;
-    if (v + 3 < size) {
+    if (i < size && v + 3 < size) {
         if (img[v] < q[32]) newer_or_same = 0;
         else if (img[v] == q[32]) {
             if (img[v + 2] < q[34]) newer_or_same = 0;
             else if (img[v + 2] == q[34] && img[v + 3] < q[35]) newer_or_same = 0;
         }
+    } else if (i >= size) {
+        free(img);
+        s->last_error = AVE_FW_FILE;
+        return 0;
     }
     if (!newer_or_same) {
         free(img);
@@ -1326,8 +1839,8 @@ int avl_download_firmware(dsd4 *s, const char *path, int *downloaded)
     }
     uint32_t sum = 0;
     for (long k = 0; k < size; k++) sum += img[k];
-    put_le32(img + size, sum); /* SwapDWORD on a big-endian host */
-    dsd4_logf(s, 1, "downloading firmware %s (%ld bytes)", path, size);
+    put_le32(img + size, sum);
+    dse5400_logf(s, 1, "downloading firmware %s (%ld bytes)", path, size);
     av_send(s, DT_FIRMWARE, 0, (uint32_t)size + 4, img);
     int ok = av_test_unit_ready(s);
     av_delay_ticks(0xb4);

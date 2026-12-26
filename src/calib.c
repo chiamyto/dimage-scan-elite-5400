@@ -1,16 +1,17 @@
 /*
- * Shading calibration math.  Ports of GetAverageData, BubbleSort,
- * CalculateDarkShadingData, CalculateWhiteShadingData and DarkSmoothProcess
- * from MFSBaseLib2891.
+ * Shading calibration math for FS-V4 (Minolta DiMAGE Scan Elite 5400).
+ * Ports of GetAverageData, BubbleSort, CalculateDarkShadingData,
+ * CalculateWhiteShadingData and DarkSmoothProcess from DS116E MFSBaseLib.
  *
- * Calibration format (READ 0x60, 32 bytes):
- *   0-1  pixels per line (BE)      2 bytes per channel   3 lines
- *   4    state flags               5 ability (bit 2: dark data, bit 3: color)
+ * Calibration format (READ 0x60, 42 bytes / 0x2a on FS-V4):
+ *   0-1   pixels per line (BE)      2 bytes per channel   3 lines
+ *   4     state flags               5 ability (bit 2: dark data, bit 3: color)
  *   9,11,13  white shading targets R,G,B (BE)
  *   15,17,19 dark shading targets  R,G,B (BE, 0xffff = none)
  *   21,23,25 base exposure R,G,B   27 max exposure   29 min exposure (LE)
+ *   33,35,37 extra setup words (LE) 39 extra byte     40..41 unused
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,7 @@ uint16_t cal_bubble_average(uint16_t *v, unsigned n)
 /* GetAverageData: for every sample position (pixel x channel) average the
  * calibration lines.  8 bit data is promoted with <<8 (SwapWORD of a byte),
  * 16 bit data is little-endian. */
-uint16_t *cal_average(const uint8_t fmt[32], uint32_t count, const uint8_t *raw)
+uint16_t *cal_average(const uint8_t fmt[CAL_FMT_LEN], uint32_t count, const uint8_t *raw)
 {
     const unsigned lines = fmt[3];
     const unsigned bpc = fmt[2];
@@ -53,10 +54,12 @@ uint16_t *cal_average(const uint8_t fmt[32], uint32_t count, const uint8_t *raw)
     return out;
 }
 
-/* CalculateDarkShadingData: subtract the dark target, clamping at zero. */
-void cal_dark_shading(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t *dark)
+/* CalculateDarkShadingData [0x11db10]: subtract the dark target, clamping at zero.
+ * Uses 4 channels (RGB+IR) when cal_mode == 2 || cal_mode == 3. */
+void cal_dark_shading(dse5400 *s, const uint8_t fmt[CAL_FMT_LEN], uint32_t count, uint16_t *dark)
 {
-    const unsigned ch = s->cal_mode == 2 ? 4 : 3;
+    const int is4 = (s->cal_mode == 2 || s->cal_mode == 3);
+    const unsigned ch = is4 ? 4 : 3;
     uint16_t def = s->ab.shading_target == 0xffff ? 0 : s->ab.shading_target;
     uint16_t t[4] = { def, def, def, def };
     const uint16_t r = be16(fmt + 15), g = be16(fmt + 17), b = be16(fmt + 19);
@@ -64,10 +67,10 @@ void cal_dark_shading(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t *
         if (r != 0xffff) t[0] = r;
         if (g != 0xffff) t[1] = g;
         if (b != 0xffff) t[2] = b;
-        if (s->cal_mode == 2 && r != 0xffff) t[3] = r;
+        if (is4 && r != 0xffff) t[3] = r;
     } else if (r != 0xffff) {
         t[0] = t[1] = t[2] = r;
-        if (s->cal_mode == 2) t[3] = r;
+        if (is4) t[3] = r;
     }
     if (s->is16)
         for (unsigned i = 0; i < ch; i++) t[i] = (uint16_t)(t[i] << 8);
@@ -77,10 +80,12 @@ void cal_dark_shading(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t *
     }
 }
 
-/* CalculateWhiteShadingData: per-sample gain = target * 0x4000 / white. */
-void cal_white_shading(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t *white)
+/* CalculateWhiteShadingData [0x11dd80]: per-sample gain = target * 0x4000 / white.
+ * Uses 4 channels (RGB+IR) when cal_mode == 2 || cal_mode == 3. */
+void cal_white_shading(dse5400 *s, const uint8_t fmt[CAL_FMT_LEN], uint32_t count, uint16_t *white)
 {
-    const unsigned ch = s->cal_mode == 2 ? 4 : 3;
+    const int is4 = (s->cal_mode == 2 || s->cal_mode == 3);
+    const unsigned ch = is4 ? 4 : 3;
     uint32_t def = s->ab.shading_target ? s->ab.shading_target : 0xfff0;
     uint16_t thr[4], tgt[4];
     for (unsigned i = 0; i < 4; i++) { tgt[i] = (uint16_t)(def << 4); thr[i] = 0x4000; }
@@ -89,15 +94,15 @@ void cal_white_shading(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t 
         if (r) { s->white_target[0] = r; tgt[0] = r; }
         if (g) { s->white_target[1] = g; tgt[1] = g; }
         if (b) { s->white_target[2] = b; tgt[2] = b; }
-        if (s->cal_mode == 2 && r) { s->white_target[3] = r; tgt[3] = r; }
+        if (is4 && r) { s->white_target[3] = r; tgt[3] = r; }
     } else if (r) {
         tgt[0] = tgt[1] = tgt[2] = r;
-        if (s->cal_mode == 2) tgt[3] = r;
+        if (is4) tgt[3] = r;
     }
     if (s->is16) {
         for (unsigned i = 0; i < ch; i++) {
             tgt[i] = (uint16_t)(tgt[i] << 8);
-            if (s->cal_mode == 3) s->white_target[i] = (uint16_t)(s->white_target[i] << 8);
+            if (is4) s->white_target[i] = (uint16_t)(s->white_target[i] << 8);
         }
     } else {
         for (unsigned i = 0; i < ch; i++)
@@ -112,32 +117,36 @@ void cal_white_shading(dsd4 *s, const uint8_t fmt[32], uint32_t count, uint16_t 
         for (uint32_t i = 0; i < count; i++) white[i] = (uint16_t)(white[i] << 4);
 }
 
-/* DarkSmoothProcess: replace dark values that are within 35 of a 600 pixel
- * running average by that average. */
-int cal_dark_smooth(uint16_t *d, uint32_t count)
+/* DarkSmoothProcess [0x11e740]:
+ * DS116E MFSBaseLib uses 4 channels, window width 1200 (0x4b0, half 600),
+ * threshold 55 (0x37).  Falls back to 600/35 only if called with 3 channels. */
+int cal_dark_smooth(uint16_t *d, uint32_t count, unsigned channels)
 {
-    const uint32_t n = count / 3;
-    if (n < 600) return 1;
-    uint16_t *sm = malloc((size_t)n * 6 + 100);
+    const unsigned ch = channels == 4 ? 4 : 3;
+    const uint32_t win = ch == 4 ? 1200u : 600u;
+    const uint32_t half = win / 2u;
+    const int thr = ch == 4 ? 0x37 : 0x23;
+    const uint32_t n = count / ch;
+    if (n < win) return 1;
+    uint16_t *sm = malloc((size_t)n * ch * 2 + 100);
     if (!sm) return 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t from, len;
-        if (i < 300) { from = 0; len = i + 300; }
-        else if (i < n - 300) { from = i - 300; len = 600; }
-        else { from = i - 300; len = (n - i) + 300; }
-        uint32_t s0 = 0, s1 = 0, s2 = 0;
+        if (i < half) { from = 0; len = i + half; }
+        else if (i < n - half) { from = i - half; len = win; }
+        else { from = i - half; len = (n - i) + half; }
+        uint32_t sum[4] = { 0, 0, 0, 0 };
         for (uint32_t k = 0; k < len; k++) {
-            const uint16_t *p = d + (size_t)(from + k) * 3;
-            s0 += p[0]; s1 += p[1]; s2 += p[2];
+            const uint16_t *p = d + (size_t)(from + k) * ch;
+            for (unsigned c = 0; c < ch; c++) sum[c] += p[c];
         }
-        sm[i * 3] = (uint16_t)(s0 / len);
-        sm[i * 3 + 1] = (uint16_t)(s1 / len);
-        sm[i * 3 + 2] = (uint16_t)(s2 / len);
+        for (unsigned c = 0; c < ch; c++)
+            sm[(size_t)i * ch + c] = (uint16_t)(sum[c] / len);
     }
-    for (uint32_t i = 0; i < n * 3; i++) {
+    for (uint32_t i = 0; i < n * ch; i++) {
         int diff = (int)sm[i] - (int)d[i];
         if (diff < 0) diff = -diff;
-        if (diff < 0x23) d[i] = sm[i];
+        if (diff < thr) d[i] = sm[i];
     }
     free(sm);
     return 1;

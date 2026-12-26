@@ -1,44 +1,47 @@
 /*
- * Transport abstraction.
+ * Transport abstraction for Minolta DiMAGE Scan Elite 5400 (USB 0686:400e).
  *
- * The original Mac OS X driver (MFSIOUsb2891.bundle, MFSIOUsbExecCommand)
+ * The original Mac OS X driver (MFSIOUsb.bundle, _MFSIOUsbExecCommand)
  * frames every SCSI-style command on the USB bulk pipes like this:
  *
  *   1. bulk-OUT : the CDB, always zero-padded to 10 bytes
  *   2. data     : bulk-OUT (host->scanner) or bulk-IN (scanner->host), optional
  *   3. bulk-IN  : one status byte (0 = GOOD, 2 = CHECK CONDITION, 8 = BUSY)
- *
- * A transport implements exactly that exchange.  Two implementations exist:
- * the IOKit one (usb_macos.c) for real hardware and a protocol-level
- * simulator (sim.c) used for testing without a scanner.
+ *                 (for 0x400e, _TakeFeedBack reads bulk-IN, not interrupt-IN)
  */
-#ifndef DSD4_TRANSPORT_H
-#define DSD4_TRANSPORT_H
+#ifndef DSE5400_TRANSPORT_H
+#define DSE5400_TRANSPORT_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-enum dsd4_dir { DSD4_DIR_NONE = 0, DSD4_DIR_IN = 1, DSD4_DIR_OUT = 2 };
+enum dse5400_dir { DSE5400_DIR_NONE = 0, DSE5400_DIR_IN = 1, DSE5400_DIR_OUT = 2 };
 
-typedef struct dsd4_transport dsd4_transport;
+typedef struct dse5400_transport dse5400_transport;
 
-struct dsd4_transport {
+struct dse5400_transport {
     /* Execute one command.  Returns 0 on transport success and stores the
      * scanner's status byte in *status; returns a negative value if the USB
      * exchange itself failed. */
-    int  (*exec)(dsd4_transport *t, const uint8_t cdb[10], enum dsd4_dir dir,
+    int  (*exec)(dse5400_transport *t, const uint8_t cdb[10], enum dse5400_dir dir,
                  void *data, size_t len, uint8_t *status);
-    void (*close)(dsd4_transport *t);
+    void (*close)(dse5400_transport *t);
     void *priv;
-    char description[128];
+    int   lock_fd;          /* advisory flock fd released by close (-1 if unused) */
+    char  description[128];
 };
 
-/* Konica Minolta DiMAGE Scan Dual IV (firmware product id "FS-V31"). */
-#define DSD4_USB_VID 0x132b
-#define DSD4_USB_PID 0x000a
+/* Minolta DiMAGE Scan Elite 5400 (Mark I, Model 2890, firmware "FS-V4"). */
+#define DSE5400_USB_VID          0x0686
+#define DSE5400_USB_PID          0x400e
+#define DSE5400_FW_PRODUCT_ID    "FS-V4"
+#define DSE5400_INQUIRY_PRODUCT  "MINOLTA FS-V4"
+#define DSE5400_MODEL_NAME       "DiMAGE Scan Elite 5400"
 
-dsd4_transport *dsd4_usb_open(char *err, size_t errlen);
-int dsd4_usb_present(void); /* scanner attached (does not open it) */
-dsd4_transport *dsd4_sim_open(const char *firmware_path, char *err, size_t errlen);
+dse5400_transport *dse5400_usb_open(char *err, size_t errlen);
+/* Non-blocking USB open: sets errno = EWOULDBLOCK and returns NULL if usb.lock is held. */
+dse5400_transport *dse5400_usb_open_nb(char *err, size_t errlen);
+int dse5400_usb_present(void); /* scanner attached (does not open it) */
+dse5400_transport *dse5400_sim_open(const char *firmware_path, char *err, size_t errlen);
 
 #endif

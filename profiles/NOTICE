@@ -1,5 +1,6 @@
-MLTF3200p.icc (DiMAGE Scan Dual4 Posi Linear) and MLTF3200n.icc (DiMAGE Scan
-Dual4 Nega Input) are Copyright 2003 KONICA MINOLTA CAMERA, INC.  They are
-redistributed unmodified from the original DiMAGE Scan software, solely so
-scans from this scanner can carry their correct colour profile.  They are not
-covered by this project's MIT licence.
+MLTF5400.icc (Minolta DiMAGE Scan Elite5400), MLTF5400p.icc (Minolta DiMAGE
+Scan Elite 5400 Posi Linear), and MLTF5400n.icc (Minolta DiMAGE Scan Elite 5400
+Nega Input) are Copyright 2003 Minolta Co.,Ltd.  They are redistributed
+unmodified from the original DiMAGE Scan software (DS116E), solely so scans
+from this scanner can carry their correct colour profile.  They are not covered
+by this project's MIT licence.

@@ -1,6 +1,7 @@
 /*
- * Port of the auto-exposure analysis kernel of MFSLib2891 (FUN_10036090 and
- * its call tree), see minolta_ae.h.
+ * Port of the auto-exposure analysis kernel of MFSLib (DS116E / MFSLib2891,
+ * DS116E address 0x100351d0, Ghidra MFSLib2891 FUN_10036090 and its call tree),
+ * see minolta_ae.h.
  *
  * Every function carries the Ghidra address of the original.  The floating
  * point arithmetic follows the PowerPC code instruction by instruction:

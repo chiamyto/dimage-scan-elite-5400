@@ -1,4 +1,17 @@
 build/
 *.dSYM/
 *.tiff
+*.tif
+*.dng
 __pycache__/
+*.BIN
+*.bin
+*.HQX
+*.hqx
+*.SIT
+*.sit
+*.dmg
+*.pkg
+.DS_Store
+*.so
+*.dylib

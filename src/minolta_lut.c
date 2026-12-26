@@ -1,5 +1,6 @@
 /*
- * Port of the tone-curve / LUT kernel of MFSLib2891 (see minolta_lut.h).
+ * Port of the tone-curve / LUT kernel of MFSLib (DS116E / MFSLib2891;
+ * verified against DS116E 0x10036080/0x100363c0/0x10036eb0), see minolta_lut.h.
  *
  * The arithmetic follows the PowerPC code instruction by instruction:
  * every fmadd / fnmsub of the original is an explicit fma() here, all other

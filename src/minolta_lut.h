@@ -1,5 +1,6 @@
 /*
- * Tone-curve / LUT kernel of MFSLib2891 (DiMAGE Scan Dual IV), ported to C.
+ * Tone-curve / LUT kernel of MFSLib (DS116E, DiMAGE Scan Elite 5400 /
+ * MFSLib2891), ported to C.
  *
  * Bit exact port of the original PowerPC functions
  *
@@ -111,8 +112,8 @@
  *     0x200  B&W linear inv.   inverted straight line (FUN_10039b30)
  *     other                    error (-1)
  *
- * Product type: GetProductType() for the Dual IV is 0xb or 0xc (both treated
- * identically by every kernel here; firmware is only downloaded for 10/0xc).
+ * Product type: GetProductType() is 0xb for the Elite 5400 (FS-V4) and 0xc
+ * for the Dual IV (FS-V31); both are treated identically by every kernel here.
  * Note: FUN_10041340 (used by the colour negative AE curve) only defines its
  * gamma for product types 3,4 (0.7) and 8,9,0xb,0xc (0.69); for any other
  * product type the original reads uninitialised stack.  This port returns

@@ -1,5 +1,6 @@
 /*
- * Port of the Minolta auto-exposure (AE) analysis kernel of MFSLib2891.
+ * Port of the Minolta auto-exposure (AE) analysis kernel of MFSLib (DS116E
+ * / MFSLib2891; verified bit-identical against DS116E MFSLib at 0x100351d0).
  *
  * AutoExposure (Ghidra 0x100078f0) analyses the 800 dpi prescan and calls
  * FUN_10036090(&input, result).  That function and its whole call tree are

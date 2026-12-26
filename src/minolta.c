@@ -1,40 +1,37 @@
 /*
  * "Minolta processing" for negatives: the original DiMAGE Scan software's
- * auto-exposure and film-curve pipeline (MFSLib2891 ScanSequence with AE on),
+ * auto-exposure and film-curve pipeline (DS116E MFSLib ScanSequence with AE on),
  * built from the bit-exact kernel ports in minolta_ae.c and minolta_lut.c.
  *
  * Sequence, as in the original:
- *   1. autofocus (AutoFocus)
- *   2. AE prescan: preview-mode scan (800 dpi, 16 bit) of the whole frame at
+ *   1. autofocus (AutoFocus, product_type = 11, sweep [-170, +170])
+ *   2. AE prescan: preview-mode scan (675 dpi, 16 bit) of the whole frame at
  *      the AE base exposure (GetAEGain), colour or mono like the film
- *      (GetAEInputData type 2 / 4)
- *   3. AE analysis (FUN_10036090) with the scanner's shading tables as the
- *      black (dark table) and light (white gain table) reference lines,
- *      full-width (3120 px, APS: from 0x288, 0x9a8 px) as ReturnShdData
- *      delivers them
- *   4. gains = AE gains x AE base exposure (AutoExposure) -> exposure of the
- *      final scan (LutAndGainSetting with no user adjustment: stretch 1)
- *   5. film curves from the AE result (CalLUT -> FUN_10036f40, fixed_curve
- *      off, product type 12) converted to final 16 bit tables (FUN_10037d70)
- *   6. final scan, then every sample is looked up through its channel's
- *      table (ApplyLUT); gray uses table 0.
- * Colour matching (MCM with MLTF3200n.icc) is left to ColorSync: the result
- * is what the "Nega Input" profile describes.
+ *      (with Grain Dissolver coupled when IsDiffuserOn is true)
+ *   3. AE analysis (DS116E 0x100351d0) with the scanner's shading tables as
+ *      the black (dark table) and light (white gain table) reference lines,
+ *      full-width (5232 px, 35 mm only)
+ *   4. gains = AE gains x AE base exposure -> exposure of the final scan
+ *   5. film curves from the AE result (CalLUT -> 0x10036080, fixed_curve off,
+ *      product type 11) converted to final 16 bit tables (0x10036eb0)
+ *   6. final scan (optionally IR-cleaned in linear space before curves), then
+ *      every sample is looked up through its channel's table (ApplyLUT); gray
+ *      uses table 0.
+ * Colour matching (MCM with MLTF5400n.icc) is left to ColorSync / caller: the
+ * result is what Minolta's "Nega Input" profile describes.
  */
-#include "dsd4_internal.h"
+#include "dse5400_internal.h"
 #include "minolta_ae.h"
 #include "minolta_lut.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#define PRODUCT_TYPE_DUAL4 12 /* MFSScannerInfo type of the FS-V31 */
-
-/* GetAEGain for the film types handled here */
-static void ae_base_gain(dsd4_film f, double g[3])
+/* GetAEGain for the film types handled here (DS116E MFSLib 0x142dc0) */
+static void ae_base_gain(dse5400_film f, double g[3])
 {
     g[0] = g[1] = g[2] = 1.0;
-    if (f == DSD4_FILM_NEGATIVE_COLOR) {
+    if (f == DSE5400_FILM_NEGATIVE_COLOR) {
         g[0] /= 0.65;
         g[1] /= 0.3;
         g[2] /= 0.2;
@@ -44,53 +41,56 @@ static void ae_base_gain(dsd4_film f, double g[3])
 /* ApplyLUT: p[c] = lut[c][p[c]] on interleaved 16 bit samples.  Float
  * samples (multi-sampling) are looked up between table entries, keeping
  * their extra precision. */
-static void apply_lut(dsd4_image *im, uint16_t *const lut[3])
+static void apply_lut(dse5400_image *im, uint16_t *const lut[3])
 {
-    const size_t n = (size_t)im->width * im->height;
+    const size_t n = (size_t)im->width * (size_t)im->height;
     const int ch = im->channels;
     if (im->bits == 32) {
         float *f = (float *)im->data;
         for (size_t i = 0; i < n; i++)
             for (int c = 0; c < ch; c++) {
-                double x = f[i * ch + c] * 65535.0;
+                double x = f[i * (size_t)ch + (size_t)c] * 65535.0;
                 x = x < 0 ? 0 : x > 65535 ? 65535 : x;
                 int k = (int)x;
                 if (k > 65534) k = 65534;
                 double t = x - k;
-                f[i * ch + c] = (float)(((1 - t) * lut[c][k] + t * lut[c][k + 1]) / 65535.0);
+                f[i * (size_t)ch + (size_t)c] =
+                    (float)(((1 - t) * lut[c][k] + t * lut[c][k + 1]) / 65535.0);
             }
         return;
     }
     uint16_t *p = (uint16_t *)im->data;
     for (size_t i = 0; i < n; i++)
-        for (int c = 0; c < ch; c++) p[i * ch + c] = lut[c][p[i * ch + c]];
+        for (int c = 0; c < ch; c++)
+            p[i * (size_t)ch + (size_t)c] = lut[c][p[i * (size_t)ch + (size_t)c]];
 }
-
 
 /* Shared core: AE analysis of a prescan-sized 16-bit image taken at the AE
  * base exposure, then the final 16-bit film tables.  dark/white are the
- * scanner's final shading tables [3][3200].  gain_out: final exposure. */
-static int ae_and_curves(const uint16_t (*dark_tab)[SHD_W], const uint16_t (*white_tab)[SHD_W], int aps,
-                         const dsd4_image *pim, int color, double gain_out[3], uint16_t *final_tab[3],
+ * scanner's shading tables [4][5400].  gain_out: final exposure. */
+static int ae_and_curves(const uint16_t (*dark_tab)[SHD_W], const uint16_t (*white_tab)[SHD_W],
+                         const dse5400_image *pim, int color, double gain_out[3], uint16_t *final_tab[3],
                          uint16_t *film_store, mfs_ae_result *ae_out)
 {
     const int film_type = color ? MFS_FILM_COLOR_NEGA : MFS_FILM_BW_NEGA;
-    const uint32_t ref_n = aps ? 0x9a8 : 0xc30, ref_start = aps ? 0x288 : 0;
+    const uint32_t ref_n = DSE5400_MAX_PIXELS; /* 5232 (0x1470), 35 mm only */
+    const uint32_t ref_start = 0;
     uint16_t *dark = malloc((size_t)ref_n * 3 * 2), *light = malloc((size_t)ref_n * 3 * 2);
-    if (!dark || !light) { free(dark); free(light); return DSD4_ERR_NOMEM; }
+    if (!dark || !light) { free(dark); free(light); return DSE5400_ERR_NOMEM; }
     for (uint32_t i = 0; i < ref_n; i++)
         for (int c = 0; c < 3; c++) {
-            dark[i * 3 + c] = dark_tab[c][ref_start + i];
-            light[i * 3 + c] = white_tab[c][ref_start + i];
+            dark[i * 3 + (uint32_t)c] = dark_tab[c][ref_start + i];
+            light[i * 3 + (uint32_t)c] = white_tab[c][ref_start + i];
         }
-    /* The original's block grid (FUN_1003a540) can run up to 3 lines past the
-     * last image row when the AE area reaches the bottom; give it 8 padding
-     * lines repeating the last row instead of reading past the buffer. */
-    const size_t row = (size_t)pim->width * pim->channels * 2;
+    /* The original's block grid can run up to 3 lines past the last image row
+     * when the AE area reaches the bottom; pad 8 lines repeating the last row. */
+    const size_t row = (size_t)pim->width * (size_t)pim->channels * 2;
     uint8_t *padded = malloc(row * ((size_t)pim->height + 8));
-    if (!padded) { free(dark); free(light); return DSD4_ERR_NOMEM; }
-    memcpy(padded, pim->data, row * pim->height);
-    for (int k = 0; k < 8; k++) memcpy(padded + row * ((size_t)pim->height + k), pim->data + row * (pim->height - 1), row);
+    if (!padded) { free(dark); free(light); return DSE5400_ERR_NOMEM; }
+    memcpy(padded, pim->data, row * (size_t)pim->height);
+    for (int k = 0; k < 8; k++)
+        memcpy(padded + row * ((size_t)pim->height + (size_t)k),
+               pim->data + row * ((size_t)pim->height - 1), row);
 
     mfs_ae_input in;
     memset(&in, 0, sizeof in);
@@ -106,17 +106,17 @@ static int ae_and_curves(const uint16_t (*dark_tab)[SHD_W], const uint16_t (*whi
     }
     in.area_w = (uint32_t)pim->width;
     in.area_h = (uint32_t)pim->height;
-    in.product = PRODUCT_TYPE_DUAL4;
+    in.product = PRODUCT_TYPE_ELITE5400;
     mfs_ae_result ae;
     memset(&ae, 0, sizeof ae);
     int r = mfs_ae_analyze(&in, &ae);
     free(padded);
     free(dark);
     free(light);
-    if (r != 0) return DSD4_ERR_SCANNER;
+    if (r != 0) return DSE5400_ERR_SCANNER;
     /* AutoExposure: gains x AE base gain (mono: every channel from the first) */
     double base[3];
-    ae_base_gain(color ? DSD4_FILM_NEGATIVE_COLOR : DSD4_FILM_NEGATIVE_BW, base);
+    ae_base_gain(color ? DSE5400_FILM_NEGATIVE_COLOR : DSE5400_FILM_NEGATIVE_BW, base);
     for (int c = 0; c < 3; c++) {
         ae.gain[c] *= color ? base[c] : base[1];
         gain_out[c] = color ? ae.gain[c] : ae.gain[0];
@@ -127,7 +127,7 @@ static int ae_and_curves(const uint16_t (*dark_tab)[SHD_W], const uint16_t (*whi
     memset(&lp, 0, sizeof lp);
     lp.film_type = film_type;
     lp.fixed_curve = 0;
-    lp.product_type = PRODUCT_TYPE_DUAL4;
+    lp.product_type = PRODUCT_TYPE_ELITE5400;
     mfs_lut_ae_from_be(&lp.ae, raw);
     mfs_lut_desc film[3], fin[3];
     for (int c = 0; c < 3; c++) {
@@ -136,30 +136,30 @@ static int ae_and_curves(const uint16_t (*dark_tab)[SHD_W], const uint16_t (*whi
     }
     mfs_lut_state st;
     memset(&st, 0, sizeof st);
-    if (mfs_lut_film_curve(&lp, film, &st) != 0) return DSD4_ERR_SCANNER;
+    if (mfs_lut_film_curve(&lp, film, &st) != 0) return DSE5400_ERR_SCANNER;
     for (int c = 0; c < (color ? 3 : 1); c++)
-        if (mfs_lut_convert(&film[c], &fin[c]) != 0) return DSD4_ERR_SCANNER;
+        if (mfs_lut_convert(&film[c], &fin[c]) != 0) return DSE5400_ERR_SCANNER;
     if (ae_out) *ae_out = ae;
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
-static void to8(dsd4_image *img)
+static void to8(dse5400_image *img)
 {
-    size_t n = (size_t)img->width * img->height * img->channels;
+    size_t n = (size_t)img->width * (size_t)img->height * (size_t)img->channels;
     for (size_t i = 0; i < n; i++) img->data[i] = (uint8_t)(((uint16_t *)img->data)[i] >> 8);
     img->bits = 8;
-    img->stride = (size_t)img->width * img->channels;
+    img->stride = (size_t)img->width * (size_t)img->channels;
 }
 
 /* the frame under the lens, or -1 */
-static int current_frame(dsd4 *s)
+static int current_frame(dse5400 *s)
 {
-    dsd4_holder_info h;
-    return dsd4_get_holder(s, &h) == DSD4_OK ? h.current_frame : -1;
+    dse5400_holder_info h;
+    return dse5400_get_holder(s, &h) == DSE5400_OK ? h.current_frame : -1;
 }
 
 /* remember an AE result for the current frame (Minolta preview -> scan) */
-static void cache_store(dsd4 *s, int frame, dsd4_film film, const double gain[3], const mfs_ae_result *ae,
+static void cache_store(dse5400 *s, int frame, dse5400_film film, const double gain[3], const mfs_ae_result *ae,
                         uint16_t *const tab[3])
 {
     if (!s->ae_cache.tab) s->ae_cache.tab = malloc((size_t)3 * 65536 * sizeof *s->ae_cache.tab);
@@ -175,22 +175,27 @@ static void cache_store(dsd4 *s, int frame, dsd4_film film, const double gain[3]
     s->ae_cache.valid = 1;
 }
 
-static int cache_hit(dsd4 *s, int frame, dsd4_film film)
+static int cache_hit(dse5400 *s, int frame, dse5400_film film)
 {
     return s->ae_cache.valid && frame >= 0 && s->ae_cache.frame == frame && s->ae_cache.film == (int)film &&
            s->ae_cache.holder == s->holder_type;
 }
 
-/* AE prescan parameters: preview mode, 800 dpi, 16 bit, whole frame, AE base exposure */
-static dsd4_scan_params prescan_params(const dsd4_scan_params *p)
+/* AE prescan parameters: preview mode, 675 dpi, 16 bit, whole frame, AE base exposure */
+static dse5400_scan_params prescan_params(const dse5400_scan_params *p)
 {
-    dsd4_scan_params pre = *p;
+    dse5400_scan_params pre = *p;
+    int gd = dse5400_gd_effective(p);
     pre.preview = 1;
-    pre.dpi = 800;
+    pre.dpi = DSE5400_PREVIEW_DPI;
     pre.bits = 16;
     pre.raw = 0;
     pre.float_out = 0;
     pre.multi_sample = 1;
+    pre.ir_mode = DSE5400_IR_OFF;
+    pre.ir_capture_only = 0;
+    pre.ir_keep_raw = 0;
+    pre.gd_mode = gd ? DSE5400_GD_ON : DSE5400_GD_OFF;
     pre.x = pre.y = pre.w = pre.h = 0;
     double base[3];
     ae_base_gain(p->film, base);
@@ -198,71 +203,71 @@ static dsd4_scan_params prescan_params(const dsd4_scan_params *p)
     return pre;
 }
 
-int dsd4_preview_minolta(dsd4 *s, const dsd4_scan_params *sp, dsd4_image *img, dsd4_minolta_info *info,
-                         dsd4_progress_fn cb, void *ud)
+int dse5400_preview_minolta(dse5400 *s, const dse5400_scan_params *sp, dse5400_image *img, dse5400_minolta_info *info,
+                            dse5400_progress_fn cb, void *ud)
 {
     memset(img, 0, sizeof *img);
     if (info) memset(info, 0, sizeof *info);
-    if (sp->film != DSD4_FILM_NEGATIVE_COLOR && sp->film != DSD4_FILM_NEGATIVE_BW) return DSD4_ERR_PARAM;
-    const int color = sp->film == DSD4_FILM_NEGATIVE_COLOR;
-    dsd4_scan_params p = *sp;
+    if (sp->film != DSE5400_FILM_NEGATIVE_COLOR && sp->film != DSE5400_FILM_NEGATIVE_BW) return DSE5400_ERR_PARAM;
+    const int color = sp->film == DSE5400_FILM_NEGATIVE_COLOR;
+    dse5400_scan_params p = *sp;
     int r;
     if (p.frame > 0) {
         if (cb) cb(ud, "moving to frame", -1);
-        if ((r = dsd4_select_frame(s, p.frame))) return r;
+        if ((r = dse5400_select_frame(s, p.frame))) return r;
         p.frame = 0;
     }
-    if (p.focus == DSD4_FOCUS_AUTO) {
+    if (p.focus == DSE5400_FOCUS_AUTO) {
         int best = 0;
-        if ((r = dsd4_autofocus(s, &p, &best, cb, ud))) return r;
+        if ((r = dse5400_autofocus(s, &p, &best, cb, ud))) return r;
         p.focus = best;
     }
-    dsd4_scan_params pre = prescan_params(&p);
+    dse5400_scan_params pre = prescan_params(&p);
     if (cb) cb(ud, "preview (Minolta processing)", -1);
-    if ((r = dsd4_scan(s, &pre, img, cb, ud))) return r;
+    if ((r = dse5400_scan(s, &pre, img, cb, ud))) return r;
 
     uint16_t *tabs = malloc((size_t)6 * 65536 * sizeof *tabs);
-    if (!tabs) { dsd4_image_free(img); return DSD4_ERR_NOMEM; }
+    if (!tabs) { dse5400_image_free(img); return DSE5400_ERR_NOMEM; }
     uint16_t *final_tab[3] = { tabs + 3 * 65536, tabs + 4 * 65536, tabs + 5 * 65536 };
     double gain[3], base[3];
     mfs_ae_result ae;
-    r = ae_and_curves((const uint16_t (*)[SHD_W])s->dark, (const uint16_t (*)[SHD_W])s->white,
-                      s->holder_type == 1, img, color, gain, final_tab, tabs, &ae);
+    const uint16_t (*dtab)[SHD_W] = (const uint16_t (*)[SHD_W])(pre.gd_mode == DSE5400_GD_ON ? s->dark_diffuser : s->dark);
+    const uint16_t (*wtab)[SHD_W] = (const uint16_t (*)[SHD_W])(pre.gd_mode == DSE5400_GD_ON ? s->white_diffuser : s->white);
+    r = ae_and_curves(dtab, wtab, img, color, gain, final_tab, tabs, &ae);
     if (r) {
         free(tabs);
-        dsd4_image_free(img);
-        return r == DSD4_ERR_NOMEM ? r : DSD4_ERR_SCANNER;
+        dse5400_image_free(img);
+        return r == DSE5400_ERR_NOMEM ? r : DSE5400_ERR_SCANNER;
     }
     cache_store(s, current_frame(s), p.film, gain, &ae, final_tab);
-    /* the final scan would be exposed at 'gain': scale the prescan likewise
-     * (the response is linear), then the film curves */
     ae_base_gain(p.film, base);
     const int ch = img->channels;
-    const size_t n = (size_t)img->width * img->height;
+    const size_t n = (size_t)img->width * (size_t)img->height;
     uint16_t *px = (uint16_t *)img->data;
     for (int c = 0; c < ch; c++) {
         const double k = gain[color ? c : 0] / base[color ? c : 1];
         for (size_t i = 0; i < n; i++) {
-            double v = px[i * ch + c] * k;
-            px[i * ch + c] = final_tab[c][(uint16_t)(v > 65535 ? 65535 : v + 0.5)];
+            double v = px[i * (size_t)ch + (size_t)c] * k;
+            px[i * (size_t)ch + (size_t)c] = final_tab[c][(uint16_t)(v > 65535 ? 65535 : v + 0.5)];
         }
     }
     free(tabs);
-    if (sp->dpi > 0 && sp->dpi < 800) {
-        int dw = img->width * sp->dpi / 800, dh = img->height * sp->dpi / 800;
-        uint8_t *rs = dsd4_resample16(px, img->width, img->height, ch, dw > 0 ? dw : 1, dh > 0 ? dh : 1);
+    if (sp->dpi > 0 && sp->dpi < DSE5400_PREVIEW_DPI) {
+        int dw = img->width * sp->dpi / DSE5400_PREVIEW_DPI;
+        int dh = img->height * sp->dpi / DSE5400_PREVIEW_DPI;
+        uint8_t *rs = dse5400_resample16(px, img->width, img->height, ch, dw > 0 ? dw : 1, dh > 0 ? dh : 1);
         if (rs) {
             free(img->data);
             img->data = rs;
             img->width = dw > 0 ? dw : 1;
             img->height = dh > 0 ? dh : 1;
-            img->stride = (size_t)img->width * ch * 2;
+            img->stride = (size_t)img->width * (size_t)ch * 2;
             img->dpi = sp->dpi;
         }
     }
     if (sp->bits == 8) to8(img);
     img->minolta = 1;
-    dsd4_logf(s, 1, "Minolta AE: exposure %.3f/%.3f/%.3f", gain[0], gain[1], gain[2]);
+    dse5400_logf(s, 1, "Minolta AE: exposure %.3f/%.3f/%.3f", gain[0], gain[1], gain[2]);
     if (info) {
         for (int c = 0; c < 3; c++) {
             info->exposure[c] = gain[c];
@@ -270,181 +275,192 @@ int dsd4_preview_minolta(dsd4 *s, const dsd4_scan_params *sp, dsd4_image *img, d
         }
         info->focus = p.focus;
     }
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
-int dsd4_scan_minolta(dsd4 *s, const dsd4_scan_params *sp, dsd4_image *img, dsd4_minolta_info *info,
-                      dsd4_progress_fn cb, void *ud)
+int dse5400_scan_minolta(dse5400 *s, const dse5400_scan_params *sp, dse5400_image *img, dse5400_minolta_info *info,
+                         dse5400_progress_fn cb, void *ud)
 {
-    return dsd4_scan_minolta_hdr(s, sp, 0, img, info, NULL, cb, ud);
+    return dse5400_scan_minolta_hdr(s, sp, 0, img, info, NULL, cb, ud);
 }
 
-int dsd4_scan_minolta_hdr(dsd4 *s, const dsd4_scan_params *sp, double ev, dsd4_image *img,
-                          dsd4_minolta_info *info, dsd4_hdr_info *hdr, dsd4_progress_fn cb, void *ud)
+int dse5400_scan_minolta_hdr(dse5400 *s, const dse5400_scan_params *sp, double ev, dse5400_image *img,
+                             dse5400_minolta_info *info, dse5400_hdr_info *hdr, dse5400_progress_fn cb, void *ud)
 {
     memset(img, 0, sizeof *img);
     if (info) memset(info, 0, sizeof *info);
     if (hdr) memset(hdr, 0, sizeof *hdr);
-    if (ev < 0 || ev > 6 || (ev > 0 && sp->preview)) return DSD4_ERR_PARAM;
-    if (sp->film != DSD4_FILM_NEGATIVE_COLOR && sp->film != DSD4_FILM_NEGATIVE_BW) return DSD4_ERR_PARAM;
-    const int color = sp->film == DSD4_FILM_NEGATIVE_COLOR;
-    dsd4_scan_params p = *sp;
+    if (ev < 0 || ev > 6 || (ev > 0 && sp->preview)) return DSE5400_ERR_PARAM;
+    if (sp->film != DSE5400_FILM_NEGATIVE_COLOR && sp->film != DSE5400_FILM_NEGATIVE_BW) return DSE5400_ERR_PARAM;
+    const int color = sp->film == DSE5400_FILM_NEGATIVE_COLOR;
+    dse5400_scan_params p = *sp;
     int r;
 
     /* 1. frame and focus first, so prescan and final scan share them */
     if (p.frame > 0) {
         if (cb) cb(ud, "moving to frame", -1);
-        if ((r = dsd4_select_frame(s, p.frame))) return r;
+        if ((r = dse5400_select_frame(s, p.frame))) return r;
         p.frame = 0;
     }
-    if (p.focus == DSD4_FOCUS_AUTO) {
+    if (p.focus == DSE5400_FOCUS_AUTO) {
         int best = 0;
-        if ((r = dsd4_autofocus(s, &p, &best, cb, ud))) return r;
+        if ((r = dse5400_autofocus(s, &p, &best, cb, ud))) return r;
         p.focus = best;
     }
 
     uint16_t *tabs = malloc((size_t)6 * 65536 * sizeof *tabs);
-    if (!tabs) return DSD4_ERR_NOMEM;
+    if (!tabs) return DSE5400_ERR_NOMEM;
     uint16_t *final_tab[3] = { tabs + 3 * 65536, tabs + 4 * 65536, tabs + 5 * 65536 };
     double gain[3];
     int black[3];
     const int frame = current_frame(s);
     if (cache_hit(s, frame, p.film)) {
-        /* a Minolta preview of this frame already ran the AE prescan */
         for (int c = 0; c < 3; c++) {
             memcpy(final_tab[c], s->ae_cache.tab + (size_t)c * 65536, 65536 * sizeof *tabs);
             gain[c] = s->ae_cache.gain[c];
             black[c] = s->ae_cache.black[c];
         }
-        dsd4_logf(s, 1, "Minolta AE: exposure %.3f/%.3f/%.3f (from the preview)", gain[0], gain[1], gain[2]);
+        dse5400_logf(s, 1, "Minolta AE: exposure %.3f/%.3f/%.3f (from the preview)", gain[0], gain[1], gain[2]);
     } else {
         /* 2. AE prescan */
-        dsd4_scan_params pre = prescan_params(&p);
+        dse5400_scan_params pre = prescan_params(&p);
         if (cb) cb(ud, "Minolta auto-exposure prescan", -1);
-        dsd4_image pim;
-        if ((r = dsd4_scan(s, &pre, &pim, cb, ud))) { free(tabs); return r; }
+        dse5400_image pim;
+        if ((r = dse5400_scan(s, &pre, &pim, cb, ud))) { free(tabs); return r; }
 
         /* 3.-5. AE analysis and film curves */
         mfs_ae_result ae;
-        r = ae_and_curves((const uint16_t (*)[SHD_W])s->dark, (const uint16_t (*)[SHD_W])s->white,
-                          s->holder_type == 1, &pim, color, gain, final_tab, tabs, &ae);
-        dsd4_image_free(&pim);
+        const uint16_t (*dtab)[SHD_W] = (const uint16_t (*)[SHD_W])(pre.gd_mode == DSE5400_GD_ON ? s->dark_diffuser : s->dark);
+        const uint16_t (*wtab)[SHD_W] = (const uint16_t (*)[SHD_W])(pre.gd_mode == DSE5400_GD_ON ? s->white_diffuser : s->white);
+        r = ae_and_curves(dtab, wtab, &pim, color, gain, final_tab, tabs, &ae);
+        dse5400_image_free(&pim);
         if (r) {
             free(tabs);
-            dsd4_logf(s, 1, "Minolta auto-exposure / film curve computation failed");
+            dse5400_logf(s, 1, "Minolta auto-exposure / film curve computation failed");
             s->last_error = AVE_GENERIC;
-            return r == DSD4_ERR_NOMEM ? r : DSD4_ERR_SCANNER;
+            return r == DSE5400_ERR_NOMEM ? r : DSE5400_ERR_SCANNER;
         }
         for (int c = 0; c < 3; c++) black[c] = ae.ch[c].dark;
         cache_store(s, frame, p.film, gain, &ae, final_tab);
-        dsd4_logf(s, 1, "Minolta AE: exposure %.3f/%.3f/%.3f", gain[0], gain[1], gain[2]);
+        dse5400_logf(s, 1, "Minolta AE: exposure %.3f/%.3f/%.3f", gain[0], gain[1], gain[2]);
     }
 
     /* 6. final scan at the AE exposure (HDR: plus a brighter second pass,
      * merged), then the film curves */
-    dsd4_scan_params fp = p;
+    dse5400_scan_params fp = p;
     fp.preview = 0;
     fp.bits = 16;
-    fp.float_out = sp->float_out; /* multi-sampled DNGs keep their precision */
+    fp.float_out = sp->float_out;
     fp.raw = 0;
     for (int c = 0; c < 3; c++) fp.exposure[c] = gain[c];
-    r = ev > 0 ? dsd4_scan_hdr(s, &fp, ev, img, hdr, cb, ud) : dsd4_scan(s, &fp, img, cb, ud);
+    r = ev > 0 ? dse5400_scan_hdr(s, &fp, ev, img, hdr, cb, ud) : dse5400_scan(s, &fp, img, cb, ud);
     if (r) { free(tabs); return r; }
     if (s->enhance) {
-        /* experimental: on the scanner's linear data, before the curves */
-        dsd4_enhance_params ep = *s->enhance;
+        dse5400_enhance_params ep = *s->enhance;
         ep.samples = fp.multi_sample;
         ep.hdr = ev > 0;
         if (cb) cb(ud, "experimental processing", -1);
-        if ((r = dsd4_enhance(img, &ep, &s->enhance_info))) { free(tabs); dsd4_image_free(img); return r; }
+        if ((r = dse5400_enhance(img, &ep, &s->enhance_info))) { free(tabs); dse5400_image_free(img); return r; }
     }
     if (cb) cb(ud, "applying film curves", -1);
     apply_lut(img, final_tab);
     free(tabs);
-    if (sp->bits == 8 && img->bits == 16) to8(img); /* ApplyLUT's 8 bit output: lut value >> 8 */
+    if (sp->bits == 8 && img->bits == 16) to8(img);
     img->minolta = 1;
     if (info) {
         for (int c = 0; c < 3; c++) info->exposure[c] = gain[c];
         info->focus = p.focus;
         for (int c = 0; c < 3; c++) info->black_level[c] = black[c];
     }
-    return DSD4_OK;
+    return DSE5400_OK;
 }
 
 /* Offline variant for an existing raw (linear, uninverted) negative scan.
- * The AE prescan is synthesised by box-downsampling the scan to ~800 dpi and
- * scaling it from the scan's exposure to the AE base exposure; the AE result
- * exposure is then applied by scaling the scan likewise (the scanner's
- * response is linear, so this approximates the rescan the live pipeline
- * does; clipped highlights in the input stay clipped).  The shading tables
- * come from the calibration cache written by "dsd4 init". */
-int dsd4_minolta_convert(const dsd4_image *in, dsd4_film film, const double in_exposure[3], dsd4_image *out,
-                         dsd4_minolta_info *info)
+ * Reads the normal shading cache written by "dse5400 init" (DoSetupV4). */
+int dse5400_minolta_convert(const dse5400_image *in, dse5400_film film, const double in_exposure[3],
+                            dse5400_image *out, dse5400_minolta_info *info)
 {
     memset(out, 0, sizeof *out);
     if (info) memset(info, 0, sizeof *info);
-    if (film != DSD4_FILM_NEGATIVE_COLOR && film != DSD4_FILM_NEGATIVE_BW) return DSD4_ERR_PARAM;
-    if (in->bits != 16 || (in->channels != 1 && in->channels != 3)) return DSD4_ERR_PARAM;
-    const int color = film == DSD4_FILM_NEGATIVE_COLOR;
-    if (color && in->channels != 3) return DSD4_ERR_PARAM;
-    for (int c = 0; c < 3; c++) if (!(in_exposure[c] > 0)) return DSD4_ERR_PARAM;
+    if (film != DSE5400_FILM_NEGATIVE_COLOR && film != DSE5400_FILM_NEGATIVE_BW) return DSE5400_ERR_PARAM;
+    if (in->bits != 16 || (in->channels != 1 && in->channels != 3)) return DSE5400_ERR_PARAM;
+    const int color = film == DSE5400_FILM_NEGATIVE_COLOR;
+    if (color && in->channels != 3) return DSE5400_ERR_PARAM;
+    for (int c = 0; c < 3; c++) if (!(in_exposure[c] > 0)) return DSE5400_ERR_PARAM;
 
-    static uint16_t dark[3][SHD_W], white[3][SHD_W];
+    static uint16_t dark[SHD_CH][SHD_W], white[SHD_CH][SHD_W];
     char path[1024];
     FILE *f;
-    dsd4_support_path("darkAvg.bin", path, sizeof path);
-    if (!(f = fopen(path, "rb")) || fread(dark, 1, sizeof dark, f) != sizeof dark) { if (f) fclose(f); return DSD4_ERR_IO; }
+    dse5400_support_path("darkAvgofNormal.bin", path, sizeof path);
+    if (!(f = fopen(path, "rb")) || fread(dark, 1, sizeof dark, f) != sizeof dark) {
+        if (f) fclose(f);
+        return DSE5400_ERR_IO;
+    }
     fclose(f);
-    dsd4_support_path("whiteAvg.bin", path, sizeof path);
-    if (!(f = fopen(path, "rb")) || fread(white, 1, sizeof white, f) != sizeof white) { if (f) fclose(f); return DSD4_ERR_IO; }
+    dse5400_support_path("whiteAvgofNormal.bin", path, sizeof path);
+    if (!(f = fopen(path, "rb")) || fread(white, 1, sizeof white, f) != sizeof white) {
+        if (f) fclose(f);
+        return DSE5400_ERR_IO;
+    }
     fclose(f);
 
     double base[3];
     ae_base_gain(film, base);
     const int ich = in->channels, och = color ? 3 : 1;
-    const int k = in->dpi > 800 ? (in->dpi + 400) / 800 : 1;
-    dsd4_image pim = { in->width / k, in->height / k, och, 16, 800, 0, NULL, { 1, 1, 1 }, 0, { 1, 1, 1 }, 0, 0 };
-    pim.stride = (size_t)pim.width * och * 2;
-    pim.data = malloc(pim.stride * pim.height);
-    if (!pim.data) return DSD4_ERR_NOMEM;
+    const int k = in->dpi > DSE5400_PREVIEW_DPI ? (in->dpi + DSE5400_PREVIEW_DPI / 2) / DSE5400_PREVIEW_DPI : 1;
+    dse5400_image pim;
+    memset(&pim, 0, sizeof pim);
+    pim.width = in->width / k;
+    pim.height = in->height / k;
+    pim.channels = och;
+    pim.bits = 16;
+    pim.dpi = DSE5400_PREVIEW_DPI;
+    pim.stride = (size_t)pim.width * (size_t)och * 2;
+    pim.digital_gain[0] = pim.digital_gain[1] = pim.digital_gain[2] = 1.0;
+    pim.raw_gain[0] = pim.raw_gain[1] = pim.raw_gain[2] = 1.0;
+    pim.data = malloc(pim.stride * (size_t)pim.height);
+    if (!pim.data) return DSE5400_ERR_NOMEM;
     const uint16_t *src = (const uint16_t *)in->data;
     for (int y = 0; y < pim.height; y++)
         for (int x = 0; x < pim.width; x++)
             for (int c = 0; c < och; c++) {
-                const int sc = ich == 3 ? (color ? c : 1) : 0; /* mono: green, like the gray scan mode */
+                const int sc = ich == 3 ? (color ? c : 1) : 0;
                 uint64_t sum = 0;
                 for (int yy = 0; yy < k; yy++)
                     for (int xx = 0; xx < k; xx++)
-                        sum += src[((size_t)(y * k + yy) * in->width + (x * k + xx)) * ich + sc];
+                        sum += src[((size_t)(y * k + yy) * (size_t)in->width + (size_t)(x * k + xx)) * (size_t)ich + (size_t)sc];
                 double v = (double)sum / (k * k) * (base[color ? c : 1] / in_exposure[color ? c : 1]);
-                ((uint16_t *)pim.data)[((size_t)y * pim.width + x) * och + c] = (uint16_t)(v > 65535 ? 65535 : v + 0.5);
+                ((uint16_t *)pim.data)[((size_t)y * (size_t)pim.width + (size_t)x) * (size_t)och + (size_t)c] =
+                    (uint16_t)(v > 65535 ? 65535 : v + 0.5);
             }
 
     uint16_t *tabs = malloc((size_t)6 * 65536 * sizeof *tabs);
-    if (!tabs) { free(pim.data); return DSD4_ERR_NOMEM; }
+    if (!tabs) { free(pim.data); return DSE5400_ERR_NOMEM; }
     uint16_t *final_tab[3] = { tabs + 3 * 65536, tabs + 4 * 65536, tabs + 5 * 65536 };
     double gain[3];
     mfs_ae_result ae;
-    int r = ae_and_curves((const uint16_t (*)[SHD_W])dark, (const uint16_t (*)[SHD_W])white, 0, &pim, color,
-                          gain, final_tab, tabs, &ae);
+    int r = ae_and_curves((const uint16_t (*)[SHD_W])dark, (const uint16_t (*)[SHD_W])white,
+                          &pim, color, gain, final_tab, tabs, &ae);
     free(pim.data);
     if (r) { free(tabs); return r; }
 
     *out = *in;
+    out->ir = NULL;
+    out->ir_mask = NULL;
     out->channels = och;
     out->bits = 16;
-    out->stride = (size_t)in->width * och * 2;
-    out->data = malloc(out->stride * in->height);
-    if (!out->data) { free(tabs); return DSD4_ERR_NOMEM; }
+    out->stride = (size_t)in->width * (size_t)och * 2;
+    out->data = malloc(out->stride * (size_t)in->height);
+    if (!out->data) { free(tabs); return DSE5400_ERR_NOMEM; }
     uint16_t *dst = (uint16_t *)out->data;
-    const size_t n = (size_t)in->width * in->height;
+    const size_t n = (size_t)in->width * (size_t)in->height;
     for (int c = 0; c < och; c++) {
         const int sc = ich == 3 ? (color ? c : 1) : 0;
         const double scale = gain[color ? c : 0] / in_exposure[color ? c : 1];
         for (size_t i = 0; i < n; i++) {
-            double v = src[i * ich + sc] * scale;
+            double v = src[i * (size_t)ich + (size_t)sc] * scale;
             uint16_t s16 = (uint16_t)(v > 65535 ? 65535 : v + 0.5);
-            dst[i * och + c] = final_tab[c][s16];
+            dst[i * (size_t)och + (size_t)c] = final_tab[c][s16];
         }
     }
     free(tabs);
@@ -452,5 +468,5 @@ int dsd4_minolta_convert(const dsd4_image *in, dsd4_film film, const double in_e
         for (int c = 0; c < 3; c++) info->exposure[c] = gain[c];
         for (int c = 0; c < 3; c++) info->black_level[c] = ae.ch[c].dark;
     }
-    return DSD4_OK;
+    return DSE5400_OK;
 }
